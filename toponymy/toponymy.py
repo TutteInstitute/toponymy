@@ -8,7 +8,12 @@ from sklearn.utils.validation import check_is_fitted
 from tqdm.auto import tqdm
 
 
-from toponymy.annotation import Annotator, AnnotationStore, Executor
+from toponymy.annotation import (
+    AnnotationState,
+    Annotator,
+    AnnotationStore,
+    Executor,
+)
 from toponymy.clustering import ToponymyClusterer, Clusterer
 from toponymy.embedding_wrappers import TextEmbedderProtocol
 from toponymy.exemplar_texts import exemplar_annotator
@@ -111,6 +116,23 @@ def _keyphrase_annotator(method, fitted_keyphrases, embedding_model, layer):
         n_keyphrases=n_keyphrases,
         submodular_function=method,
     )
+
+
+def _computed_values(store, name, nodes):
+    """The value of a store annotation for each node, empty for nodes without one."""
+    annotation = store[name]
+    return [
+        annotation[node] if annotation.states[node] == AnnotationState.COMPUTED else ""
+        for node in nodes
+    ]
+
+
+def _topic_name_vector(store, nodes, n_objects):
+    """The topic name of each object, "Unlabelled" for objects in none of the nodes."""
+    vector = np.full(n_objects, "Unlabelled", dtype=object)
+    for node, name in zip(nodes, _computed_values(store, "topic_names", nodes)):
+        vector[store.cluster_object_indices[node]] = name
+    return vector
 
 
 def _run_annotators(executor, runs):
@@ -294,15 +316,11 @@ class Toponymy:
             A list of lists where topic_sizes[i][j] is the size of cluster j in layer i.
         """
 
-        def cluster_size(cluster_label_array):
-            if cluster_label_array.min() < 0:
-                return np.bincount(cluster_label_array - cluster_label_array.min())[
-                    -cluster_label_array.min() :
-                ].tolist()
-            else:
-                return np.bincount(cluster_label_array).tolist()
-
-        return [cluster_size(layer.cluster_labels) for layer in self.cluster_layers_]
+        store = self.store_
+        return [
+            [len(store.cluster_object_indices[node]) for node in store.tree.layer(i)]
+            for i in store.tree.layer_ids
+        ]
 
     def _object_to_text_function(self):
         """The function that makes exemplar text from objects; None for text objects."""
@@ -611,14 +629,23 @@ class Toponymy:
         copy_topics_to_layers(self.store_, self.cluster_layers_)
 
         for i, layer in enumerate(self.cluster_layers_):
-            self.topic_names_[i] = layer.topic_names
-            self.topic_name_vectors_[i] = layer.make_topic_name_vector()
+            nodes = tree.layer(i)
+            self.topic_names_[i] = _computed_values(self.store_, "topic_names", nodes)
+            self.topic_name_vectors_[i] = _topic_name_vector(
+                self.store_, nodes, len(embedding_vectors)
+            )
+            # Layers keep the vector for the public layer API
+            layer.topic_name_vector = self.topic_name_vectors_[i]
             if summarize:
-                self.topic_summaries_[i] = layer.topic_summaries
-                self.topic_explanations_[i] = layer.topic_explanations
+                self.topic_summaries_[i] = _computed_values(
+                    self.store_, "topic_summaries", nodes
+                )
+                self.topic_explanations_[i] = _computed_values(
+                    self.store_, "topic_explanations", nodes
+                )
 
-            # Compute and cache topic sizes for efficient access and serialization
-            self.topic_sizes_ = self._compute_topic_sizes()
+        # Cache topic sizes for efficient access and serialization
+        self.topic_sizes_ = self._compute_topic_sizes()
 
         return self
 

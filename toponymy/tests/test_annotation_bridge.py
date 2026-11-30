@@ -357,6 +357,9 @@ def test_fit_with_the_summary_layer_names_and_summarizes_every_topic(
         names = model.topic_names_[layer_id]
         summaries = model.topic_summaries_[layer_id]
         explanations = model.topic_explanations_[layer_id]
+        assert names == layer.topic_names
+        assert summaries == layer.topic_summaries
+        assert explanations == layer.topic_explanations
         assert (
             len(names) == len(summaries) == len(explanations) == len(layer.topic_names)
         )
@@ -573,3 +576,23 @@ def test_fit_non_text_layer_0_exemplars_ignore_exemplar_method(
         all_sentences, object_vectors, method="facility_location"
     )
     assert (layer.exemplars, layer.exemplar_indices) == expected
+
+
+def test_fit_results_match_the_layers(
+    make_counting_model, all_sentences, object_vectors, clusterable_vectors
+):
+    model = make_counting_model(CountingNamer()).fit(
+        all_sentences, object_vectors, clusterable_vectors
+    )
+
+    assert len(model.topic_sizes_) == len(model.cluster_layers_)
+    for i, layer in enumerate(model.cluster_layers_):
+        labels = layer.cluster_labels
+        assert model.topic_names_[i] == layer.topic_names
+        assert (
+            model.topic_name_vectors_[i].tolist()
+            == layer.make_topic_name_vector().tolist()
+        )
+        assert model.topic_sizes_[i] == [
+            int(np.sum(labels == cluster)) for cluster in range(labels.max() + 1)
+        ]
