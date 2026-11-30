@@ -12,7 +12,13 @@ from toponymy.annotation import Annotator, AnnotationStore, Executor
 from toponymy.clustering import ToponymyClusterer, Clusterer
 from toponymy.embedding_wrappers import TextEmbedderProtocol
 from toponymy.exemplar_texts import exemplar_annotator
-from toponymy.keyphrases import InformationWeightedKeyphraseAnnotator, KeyphraseBuilder
+from toponymy.keyphrases import (
+    BM25KeyphraseAnnotator,
+    CentralKeyphraseAnnotator,
+    InformationWeightedKeyphraseAnnotator,
+    KeyphraseBuilder,
+    SubmodularKeyphraseAnnotator,
+)
 from toponymy.subtopics import CentralSubtopicAnnotator, SubmodularSubtopicAnnotator
 from toponymy.cluster_layer import (
     ClusterLayer,
@@ -62,6 +68,49 @@ def _with_null_topic(annotator, null_topic):
 
 
 _SUBTOPIC_METHODS = ("central", "facility_location", "saturated_coverage")
+
+
+_KEYPHRASE_METHODS = (
+    "information_weighted",
+    "central",
+    "bm25",
+    "saturated_coverage",
+    "facility_location",
+    "graph_cut",
+)
+
+
+def _keyphrase_annotator(method, fitted_keyphrases, embedding_model, layer):
+    """The annotator for a keyphrase method, with the layer's keyphrase settings."""
+    n_keyphrases = layer.n_keyphrases
+    alpha = layer.keyphrase_diversify_alpha
+    if method == "information_weighted":
+        return InformationWeightedKeyphraseAnnotator(
+            fitted_keyphrases,
+            embedding_model,
+            n_keyphrases=n_keyphrases,
+            max_alpha=alpha,
+        )
+    if method == "central":
+        return CentralKeyphraseAnnotator(
+            fitted_keyphrases,
+            embedding_model,
+            n_keyphrases=n_keyphrases,
+            diversify_alpha=alpha,
+        )
+    if method == "bm25":
+        return BM25KeyphraseAnnotator(
+            fitted_keyphrases,
+            embedding_model,
+            n_keyphrases=n_keyphrases,
+            diversify_alpha=alpha,
+        )
+    return SubmodularKeyphraseAnnotator(
+        fitted_keyphrases,
+        embedding_model,
+        n_keyphrases=n_keyphrases,
+        submodular_function=method,
+    )
 
 
 def _run_annotators(executor, runs):
@@ -299,26 +348,26 @@ class Toponymy:
         return runs
 
     def _keyphrase_runs(self, keyphrase_method):
-        """The (annotator, nodes) pairs that make each layer's information weighted keyphrases."""
-        if keyphrase_method != "information_weighted":
-            return []
-        # The vectors fit embedded itself, so the annotator does not embed them again
+        """The (annotator, nodes) pairs that make each layer's keyphrases."""
+        if keyphrase_method not in _KEYPHRASE_METHODS:
+            raise ValueError(
+                f"Unknown keyphrase generation method: {keyphrase_method}. "
+                "Use 'information_weighted', 'central', 'saturated_coverage', "
+                "'facility_location', 'graph_cut', or 'bm25'."
+            )
+        # The vectors fit embedded itself, so the annotators do not embed them again
         fitted_keyphrases = SimpleNamespace(
             object_x_keyphrase_matrix_=self.object_x_keyphrase_matrix_,
             keyphrase_list_=self.keyphrase_list_,
             keyphrase_vectors_=self.keyphrase_vectors_,
         )
-        base = InformationWeightedKeyphraseAnnotator(
-            fitted_keyphrases, self.embedding_model
-        )
         runs = []
         for i, layer in enumerate(self.cluster_layers_):
             if not has_stock_keyphrases(layer):
                 continue
-            # Copies share the keyphrase vectors across layers, as the legacy layers do
-            annotator = copy.copy(base)
-            annotator.n_keyphrases = layer.n_keyphrases
-            annotator.max_alpha = layer.keyphrase_diversify_alpha
+            annotator = _keyphrase_annotator(
+                keyphrase_method, fitted_keyphrases, self.embedding_model, layer
+            )
             runs.append((annotator, self.store_.tree.layer(i)))
         return runs
 

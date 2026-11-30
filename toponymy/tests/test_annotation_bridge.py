@@ -151,38 +151,65 @@ def test_fit_leaves_custom_layer_classes_alone(
     ] == layer.exemplar_indices
 
 
-def test_fit_keyphrases_match_the_layer_method(
-    make_model, all_sentences, object_vectors, clusterable_vectors
-):
-    model = make_model().fit(all_sentences, object_vectors, clusterable_vectors)
+KEYPHRASE_METHODS = [
+    "information_weighted",
+    "central",
+    "bm25",
+    "saturated_coverage",
+    "facility_location",
+    "graph_cut",
+]
 
+
+@pytest.mark.parametrize("method", KEYPHRASE_METHODS)
+def test_fit_keyphrases_match_the_layer_method(
+    make_model, monkeypatch, all_sentences, object_vectors, clusterable_vectors, method
+):
+    legacy = ClusterLayerText.make_keyphrases
+    calls = []
+
+    def counting(self, *args, **kwargs):
+        calls.append(self)
+        return legacy(self, *args, **kwargs)
+
+    monkeypatch.setattr(ClusterLayerText, "make_keyphrases", counting)
+    model = make_model().fit(
+        all_sentences, object_vectors, clusterable_vectors, keyphrase_method=method
+    )
+    monkeypatch.setattr(ClusterLayerText, "make_keyphrases", legacy)
+
+    assert calls == []
     for layer in model.cluster_layers_:
         fitted = layer.keyphrases
-        expected = ClusterLayerText.make_keyphrases(
+        expected = legacy(
             layer,
             model.keyphrase_list_,
             model.object_x_keyphrase_matrix_,
             model.keyphrase_vectors_.copy(),
             model.embedding_model,
+            method=method,
         )
-        assert fitted == expected
+        assert fitted == [list(map(str, phrases)) for phrases in expected]
 
 
-def test_fit_annotates_information_weighted_keyphrases(
+def test_fit_rejects_an_unknown_keyphrase_method(
     make_model, all_sentences, object_vectors, clusterable_vectors
 ):
-    model = make_model().fit(all_sentences, object_vectors, clusterable_vectors)
+    with pytest.raises(ValueError, match="Unknown keyphrase generation method"):
+        make_model().fit(
+            all_sentences,
+            object_vectors,
+            clusterable_vectors,
+            keyphrase_method="nonsense",
+        )
 
-    for layer_id, layer in enumerate(model.cluster_layers_):
-        nodes = model.store_.tree.layer(layer_id)
-        assert [model.store_.keyphrases[node] for node in nodes] == layer.keyphrases
 
-
-def test_fit_copies_other_keyphrase_methods_into_the_store(
-    make_model, all_sentences, object_vectors, clusterable_vectors
+@pytest.mark.parametrize("method", KEYPHRASE_METHODS)
+def test_fit_annotates_keyphrases_into_the_store(
+    make_model, all_sentences, object_vectors, clusterable_vectors, method
 ):
     model = make_model().fit(
-        all_sentences, object_vectors, clusterable_vectors, keyphrase_method="central"
+        all_sentences, object_vectors, clusterable_vectors, keyphrase_method=method
     )
 
     for layer_id, layer in enumerate(model.cluster_layers_):
@@ -236,7 +263,7 @@ def test_fit_subtopics_match_the_layer_method(
             name_vectors,
             method=method,
         )
-        assert fitted == expected
+        assert fitted == [list(map(str, phrases)) for phrases in expected]
         nodes = model.store_.tree.layer(layer_id)
         assert [model.store_.subtopics[node] for node in nodes] == expected
 
