@@ -30,7 +30,7 @@ from toponymy.tests.helpers.dummy_wrappers import (
     DummySingleWrapper,
     DummyAsyncSingleWrapper,
 )
-from toponymy.annotation import Annotation, AnnotationStore, Executor, AnnotationTree
+from toponymy.annotation import Annotation, Store, Executor, AnnotationTree
 
 logger = logging.getLogger(__name__)
 
@@ -411,7 +411,7 @@ def topic_store(valid_cluster_tree):
     topic = Annotation("topic", tree)
     for node in tree.nodes:
         topic[node] = f"T{node.layer}-{node.cluster}"
-    return AnnotationStore(tree, [topic])
+    return Store(tree, [topic])
 
 
 @pytest.fixture
@@ -437,7 +437,7 @@ def deep_topic_store(deep_cluster_tree):
     topic = Annotation("topic", tree)
     for node in tree.nodes:
         topic[node] = f"T{node.layer}-{node.cluster}"
-    return AnnotationStore(tree, [topic])
+    return Store(tree, [topic])
 
 
 @pytest.fixture

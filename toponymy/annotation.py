@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic
 from abc import abstractmethod
 from types import MappingProxyType
 import asyncio
@@ -403,7 +403,7 @@ class AnnotationTree:
         return result
 
 
-class AnnotationState(Enum):
+class EntryState(Enum):
     EMPTY = "empty"
     COMPUTED = "computed"
     FAILED = "failed"
@@ -430,10 +430,11 @@ class BaseAnnotation(Mapping[NodeId, T]):
 
     name: str
     tree: AnnotationTree
+    kind = "annotation"
 
     @property
     @abstractmethod
-    def states(self) -> Mapping[NodeId, AnnotationState]:
+    def states(self) -> Mapping[NodeId, EntryState]:
         """The state of every node in the tree."""
 
     @abstractmethod
@@ -446,14 +447,12 @@ class BaseAnnotation(Mapping[NodeId, T]):
             node = self.tree.check(node)
         except (KeyError, TypeError):
             return False
-        return self.states[node] is AnnotationState.COMPUTED
+        return self.states[node] is EntryState.COMPUTED
 
     def __iter__(self) -> Iterator[NodeId]:
         """Iterate over computed nodes in tree order."""
         states = self.states
-        return (
-            node for node in self.tree.nodes if states[node] is AnnotationState.COMPUTED
-        )
+        return (node for node in self.tree.nodes if states[node] is EntryState.COMPUTED)
 
     def __len__(self) -> int:
         """Return the number of computed nodes."""
@@ -487,9 +486,7 @@ class BaseAnnotation(Mapping[NodeId, T]):
         states = self.states
         checked = (self.tree.check(node) for node in nodes)
         return {
-            node: self[node]
-            for node in checked
-            if states[node] is AnnotationState.COMPUTED
+            node: self[node] for node in checked if states[node] is EntryState.COMPUTED
         }
 
     def __repr__(self) -> str:
@@ -519,8 +516,8 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
         self.tree = tree
 
         self._values: dict[NodeId, T] = {}
-        self._states: dict[NodeId, AnnotationState] = {
-            node: AnnotationState.EMPTY for node in tree.nodes
+        self._states: dict[NodeId, EntryState] = {
+            node: EntryState.EMPTY for node in tree.nodes
         }
         self._states_view = MappingProxyType(self._states)
 
@@ -531,7 +528,7 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
     def __setitem__(self, node: NodeId, value: T) -> None:
         node = self.tree.check(node)
         self._values[node] = value
-        self._states[node] = AnnotationState.COMPUTED
+        self._states[node] = EntryState.COMPUTED
 
     def __delitem__(self, node: NodeId) -> None:
         """Delete a computed value and reset its state to EMPTY.
@@ -546,10 +543,10 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
             raise KeyError(node)
 
         del self._values[node]
-        self._states[node] = AnnotationState.EMPTY
+        self._states[node] = EntryState.EMPTY
 
     @property
-    def states(self) -> Mapping[NodeId, AnnotationState]:
+    def states(self) -> Mapping[NodeId, EntryState]:
         """A live, read-only view of the state of every node."""
         return self._states_view
 
@@ -557,13 +554,13 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
         """Discard any computed value and mark the node FAILED."""
         node = self.tree.check(node)
         self._values.pop(node, None)
-        self._states[node] = AnnotationState.FAILED
+        self._states[node] = EntryState.FAILED
 
     def reset(self, node: NodeId) -> None:
         """Discard any computed value and reset the node to EMPTY."""
         node = self.tree.check(node)
         self._values.pop(node, None)
-        self._states[node] = AnnotationState.EMPTY
+        self._states[node] = EntryState.EMPTY
 
     def computed(
         self,
@@ -598,9 +595,7 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
 
     def to_layered_list(self) -> list[list[T]]:
         """Return values as a list indexed by layer and cluster."""
-        if not all(
-            state is AnnotationState.COMPUTED for state in self._states.values()
-        ):
+        if not all(state is EntryState.COMPUTED for state in self._states.values()):
             raise ValueError("Not all nodes have computed values")
 
         return [
@@ -740,7 +735,7 @@ class IndexedAnnotation(BaseAnnotation[SequenceABC[Any] | np.ndarray]):
             self.check_layer_partitions()
 
     @property
-    def states(self) -> Mapping[NodeId, AnnotationState]:
+    def states(self) -> Mapping[NodeId, EntryState]:
         """The state of every node in the tree."""
         return self._indices.states
 
@@ -942,23 +937,92 @@ class IndexedAnnotation(BaseAnnotation[SequenceABC[Any] | np.ndarray]):
             )
 
 
-class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
-    """Annotations by name, for one tree.
+_NO_VALUE = object()
 
-    The public collection interface is read-only. Annotations are added
-    through `add()`, which validates their identity and tree.
+
+class CorpusEntry(Generic[T]):
+    """One named value for the whole corpus, with one state.
+
+    An entry starts EMPTY, or COMPUTED if made with a value. Writing a value
+    makes it COMPUTED, replacing any earlier value; ``fail`` discards the
+    value and marks it FAILED; ``reset`` discards it and returns it to EMPTY.
+    """
+
+    kind = "corpus"
+
+    def __init__(self, name: str, value: Any = _NO_VALUE) -> None:
+        self.name = name
+        self._value: Any = None
+        self._state = EntryState.EMPTY
+        self._failure_reason: str | None = None
+        if value is not _NO_VALUE:
+            self.write(value)
+
+    @property
+    def state(self) -> EntryState:
+        return self._state
+
+    @property
+    def failure_reason(self) -> str | None:
+        """Why the entry failed, or None if it isn't FAILED."""
+        return self._failure_reason
+
+    @property
+    def value(self) -> T:
+        """The value; raises NotComputedError unless the entry is COMPUTED."""
+        if self._state is not EntryState.COMPUTED:
+            raise KeyError(f"corpus entry {self.name!r} is {self._state.value}")
+        return self._value
+
+    def write(self, value: T) -> None:
+        """Store ``value`` and mark the entry COMPUTED."""
+        self._value = value
+        self._state = EntryState.COMPUTED
+        self._failure_reason = None
+
+    def fail(self, reason: str | None = None) -> None:
+        """Discard any value and mark the entry FAILED, recording ``reason``."""
+        self._value = None
+        self._state = EntryState.FAILED
+        self._failure_reason = reason
+
+    def reset(self) -> None:
+        """Discard any value and return the entry to EMPTY."""
+        self._value = None
+        self._state = EntryState.EMPTY
+        self._failure_reason = None
+
+    def __repr__(self) -> str:
+        return f"CorpusEntry(name={self.name!r}, state={self._state.value})"
+
+
+def _kind(entry: Any) -> str:
+    return "an annotation" if isinstance(entry, BaseAnnotation) else "a corpus entry"
+
+
+class Store(Mapping[str, Any]):
+    """Annotations and corpus entries by name, for one tree.
+
+    An entry is either an annotation, with a value for each node of the tree,
+    or a corpus entry, with one value for the whole corpus. All entries share
+    one set of names. ``store[name]`` and ``store.name`` return the entry
+    itself: the annotation, or the corpus entry, whose value is
+    ``entry.value``.
+
+    The collection interface is read-only; entries are added through ``add``.
+    The node views (``node``, ``node_states``, ``nodes``, ``layer``) cover
+    annotations only.
     """
 
     def __init__(
         self,
         tree: AnnotationTree,
-        annotations: Iterable[BaseAnnotation[Any]] = (),
+        entries: Iterable[BaseAnnotation[Any] | CorpusEntry[Any]] = (),
     ):
         self.tree = tree
-        self._annotations: dict[str, BaseAnnotation[Any]] = {}
-
-        for annotation in annotations:
-            self.add(annotation)
+        self._entries: dict[str, BaseAnnotation[Any] | CorpusEntry[Any]] = {}
+        for entry in entries:
+            self.add(entry)
 
     @classmethod
     def from_clusterer(
@@ -1002,7 +1066,7 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
 
         Returns
         -------
-        AnnotationStore
+        Store
             A store bound to a new ``AnnotationTree`` built from the clusterer.
 
         Raises
@@ -1073,29 +1137,30 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
 
         return cls(tree, annotations)
 
-    def __getitem__(self, name: str) -> BaseAnnotation[Any]:
-        return self._annotations[name]
+    def __getitem__(self, name: str) -> BaseAnnotation[Any] | CorpusEntry[Any]:
+        return self._entries[name]
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._annotations)
+        return iter(self._entries)
 
     def __len__(self) -> int:
-        return len(self._annotations)
+        return len(self._entries)
 
-    def __getattr__(self, name: str) -> BaseAnnotation[Any]:
+    def __getattr__(self, name: str) -> BaseAnnotation[Any] | CorpusEntry[Any]:
         """
         Return the annotation with the given name as an attribute.
 
         Raises AttributeError if the annotation does not exist.
         """
         # Called only after normal attribute lookup fails.
-        annotations = self.__dict__.get("_annotations", {})
+        entries = self.__dict__.get("_entries", {})
 
         try:
-            return annotations[name]
+            return entries[name]
         except KeyError:
             raise AttributeError(
-                f"{type(self).__name__} has no annotation " f"or attribute {name!r}"
+                f"{type(self).__name__} has no entry or attribute "
+                f"or attribute {name!r}"
             ) from None
 
     def _check_addable(
@@ -1104,35 +1169,59 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
         *,
         replace: bool = False,
     ) -> None:
-        """Validate that an annotation with this name can be added."""
-        if name in self._annotations and not replace:
+        """Validate that an entry with this name can be added."""
+        if name in self._entries and not replace:
             raise ValueError(
-                f"annotation {name!r} is already in the store; "
+                f"entry {name!r} is already in the store; "
                 "pass replace=True to replace it"
             )
 
         if hasattr(type(self), name) or name in self.__dict__:
             raise ValueError(
-                f"annotation name {name!r} collides with "
-                "an AnnotationStore attribute; use store[{name!r}]"
+                f"entry name {name!r} collides with an attribute "
+                f"of {type(self).__name__}; use store[{name!r}]"
             )
 
     def add(
         self,
-        annotation: BaseAnnotation[Any],
+        entry: BaseAnnotation[Any] | CorpusEntry[Any],
         *,
         replace: bool = False,
     ) -> None:
-        if not isinstance(annotation, BaseAnnotation):
-            raise TypeError("annotation must be a BaseAnnotation")
+        """Add an annotation or a corpus entry under its name.
 
-        name = annotation.name
+        Raises
+        ------
+        TypeError
+            If ``entry`` is neither, or would replace an entry of the other kind.
+        ValueError
+            If an annotation is bound to a different tree, or the name is taken
+            without ``replace`` or collides with an attribute of the store.
+        """
+        if isinstance(entry, BaseAnnotation):
+            if entry.tree is not self.tree:
+                raise ValueError(
+                    f"annotation {entry.name!r} is bound to a different tree"
+                )
+        elif not isinstance(entry, CorpusEntry):
+            raise TypeError("entry must be a BaseAnnotation or a CorpusEntry")
 
-        if annotation.tree is not self.tree:
-            raise ValueError(f"annotation {name!r} is bound to a different tree")
-
+        name = entry.name
         self._check_addable(name, replace=replace)
-        self._annotations[name] = annotation
+        current = self._entries.get(name)
+        if current is not None and current.kind != entry.kind:
+            raise TypeError(
+                f"entry {name!r} is of kind {current.kind!r} and can't be "
+                f"replaced by an entry of kind {entry.kind!r}"
+            )
+        self._entries[name] = entry
+
+    def _annotation_items(self) -> Iterator[tuple[str, BaseAnnotation[Any]]]:
+        return (
+            (name, entry)
+            for name, entry in self._entries.items()
+            if isinstance(entry, BaseAnnotation)
+        )
 
     def node(self, node: NodeId) -> dict[str, Any]:
         """Return computed annotation values for one node."""
@@ -1140,17 +1229,17 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
 
         return {
             name: annotation[node]
-            for name, annotation in self._annotations.items()
-            if annotation.states[node] is AnnotationState.COMPUTED
+            for name, annotation in self._annotation_items()
+            if annotation.states[node] is EntryState.COMPUTED
         }
 
-    def node_states(self, node: NodeId) -> dict[str, AnnotationState]:
+    def node_states(self, node: NodeId) -> dict[str, EntryState]:
         """Return the state of every annotation for one node."""
         node = self.tree.check(node)
 
         return {
             name: annotation.states[node]
-            for name, annotation in self._annotations.items()
+            for name, annotation in self._annotation_items()
         }
 
     def nodes(
@@ -1163,15 +1252,19 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
         return self.nodes(self.tree.layer(layer_id))
 
     def __repr__(self) -> str:
-        if not self._annotations:
-            return "AnnotationStore(empty)"
-
+        cls = type(self).__name__
+        if not self._entries:
+            return f"{cls}(empty)"
         total = len(self.tree)
         parts = ", ".join(
-            f"{name}[{len(annotation)}/{total}]"
-            for name, annotation in self._annotations.items()
+            (
+                f"{name}[{len(entry)}/{total}]"
+                if isinstance(entry, BaseAnnotation)
+                else f"{name}[{entry.state.value}]"
+            )
+            for name, entry in self._entries.items()
         )
-        return f"AnnotationStore({parts})"
+        return f"{cls}({parts})"
 
 
 class Order(Enum):
@@ -1405,7 +1498,7 @@ class NodeInput(InputSpec):
 
     def gather(self, annotation, unit, prepared):
         state = annotation.states[unit]
-        if getattr(state, "value", state) != AnnotationState.COMPUTED.value:
+        if getattr(state, "value", state) != EntryState.COMPUTED.value:
             raise NotAvailable(f"{annotation.name!r} is not computed for {unit}")
         return annotation[unit]
 
@@ -1521,7 +1614,7 @@ class NodeOutput:
 
     def fail(self, annotation, unit, keep_computed=False):
         """Mark the node failed, unless ``keep_computed`` and it already has a value."""
-        if not (keep_computed and annotation.states[unit] is AnnotationState.COMPUTED):
+        if not (keep_computed and annotation.states[unit] is EntryState.COMPUTED):
             annotation.fail(unit)
 
 
@@ -1541,9 +1634,7 @@ class MultiNodeOutput:
     def fail(self, annotation, unit, keep_computed=False):
         """Mark each node failed, except, with ``keep_computed``, those with a value."""
         for node in unit:
-            if not (
-                keep_computed and annotation.states[node] is AnnotationState.COMPUTED
-            ):
+            if not (keep_computed and annotation.states[node] is EntryState.COMPUTED):
                 annotation.fail(node)
 
 
@@ -1716,7 +1807,7 @@ class RunContext:
 class Executor:
     """Executes annotators against its annotation store."""
 
-    def __init__(self, store: AnnotationStore, runner: Runner = None):
+    def __init__(self, store: Store, runner: Runner = None):
         self.store = store
         self.runner = runner or Runner()
 
@@ -1785,6 +1876,15 @@ class Executor:
             else:
                 reads_from[name] = writes_to[spec.from_output]
 
+        ## TODO: in-between check will be generalized at a later step
+        for name in specs:
+            entry = self.store.get(reads_from[name])
+            if entry is not None and not isinstance(entry, BaseAnnotation):
+                raise TypeError(
+                    f"input {name!r} reads {reads_from[name]!r}, which is "
+                    "not an annotation"
+                )
+
         available = set(self.store) | set(writes_to.values())
         missing_required = [
             name
@@ -1824,6 +1924,12 @@ class Executor:
         for store_name in writes_to.values():
             if store_name in self.store:
                 annotation = self.store[store_name]
+                ### XXX TODO: change this check once accepting corpus entries as outputs
+                if not isinstance(annotation, BaseAnnotation):
+                    raise TypeError(
+                        f"output {store_name!r} is {_kind(annotation)}, "
+                        "not an annotation"
+                    )
                 if isinstance(annotation, IndexedAnnotation):
                     raise TypeError(
                         f"output annotation {store_name!r} must not be an "

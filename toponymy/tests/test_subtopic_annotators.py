@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from toponymy.annotation import Annotation, AnnotationStore, AnnotationTree, Executor
+from toponymy.annotation import Annotation, Store, AnnotationTree, Executor
 from toponymy.clusterers import build_cluster_tree
 from toponymy.subtopics import (
     CentralSubtopicAnnotator,
@@ -18,7 +18,7 @@ NAMES = [f"topic {i}" for i in range(12)]
 
 def make_store(layer_0, layer_1, names, vectors):
     tree = AnnotationTree(build_cluster_tree([layer_0, layer_1]))
-    store = AnnotationStore(tree)
+    store = Store(tree)
     topic_names = Annotation("topic_names", tree)
     embeddings = Annotation("topic_name_embeddings", tree)
     for node in tree.layer(0):

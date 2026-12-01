@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from tenacity import wait_none
 
-from toponymy.annotation import Annotation, AnnotationStore, AnnotationTree, Executor
+from toponymy.annotation import Annotation, Store, AnnotationTree, Executor
 from toponymy.clusterers import build_cluster_tree
 from toponymy.tests.helpers.dummy_wrappers import (
     CountingNamer,
@@ -27,7 +27,7 @@ VECTORS = {
 
 def make_store():
     tree = AnnotationTree(build_cluster_tree([LAYER_0, LAYER_1]))
-    store = AnnotationStore(tree)
+    store = Store(tree)
     annotations = {
         name: Annotation(name, tree)
         for name in (

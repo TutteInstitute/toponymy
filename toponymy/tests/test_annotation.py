@@ -10,12 +10,13 @@ import pandas as pd
 from sklearn.exceptions import NotFittedError
 
 from toponymy.annotation import (
+    _members_by_cluster,
     Annotation,
-    AnnotationState,
-    AnnotationStore,
     AnnotationTree,
     BaseAnnotation,
+    CorpusEntry,
     DescendantsInput,
+    EntryState,
     Executor,
     IndexedAnnotation,
     InputSpec,
@@ -25,13 +26,13 @@ from toponymy.annotation import (
     MultiNodeInput,
     MultiNodeOutput,
     NodeId,
-    NotAvailable,
     NodeInput,
     NodeOutput,
+    NotAvailable,
     Order,
     parse_algorithm_type,
     Runner,
-    _members_by_cluster,
+    Store,
 )
 from toponymy.exemplar_texts import (
     DiverseExemplarAnnotator,
@@ -388,7 +389,7 @@ def test_annotation_initial_state(annotation, valid_cluster_tree):
     assert annotation.tree == tree
     assert len(annotation) == 0
     assert set(annotation.states.keys()) == set(tree.nodes)
-    assert all(state is AnnotationState.EMPTY for state in annotation.states.values())
+    assert all(state is EntryState.EMPTY for state in annotation.states.values())
 
 
 def test_annotation_set_and_get_with_nodeid(annotation):
@@ -396,7 +397,7 @@ def test_annotation_set_and_get_with_nodeid(annotation):
     annotation[node] = "Physics"
 
     assert annotation[node] == "Physics"
-    assert annotation.states[node] is AnnotationState.COMPUTED
+    assert annotation.states[node] is EntryState.COMPUTED
     assert len(annotation) == 1
 
 
@@ -405,7 +406,7 @@ def test_annotation_set_and_get_with_tuple_coercion(annotation):
 
     assert annotation[NodeId(1, 1)] == "Mathematics"
     assert annotation[(1, 1)] == "Mathematics"
-    assert annotation.states[NodeId(1, 1)] is AnnotationState.COMPUTED
+    assert annotation.states[NodeId(1, 1)] is EntryState.COMPUTED
 
 
 def test_annotation_getitem_unset_node_raises_keyerror(annotation):
@@ -420,11 +421,11 @@ def test_annotation_get_default_for_unset_node(annotation):
 def test_annotation_delete_resets_to_empty(annotation):
     node = NodeId(0, 2)
     annotation[node] = "Compilers"
-    assert annotation.states[node] is AnnotationState.COMPUTED
+    assert annotation.states[node] is EntryState.COMPUTED
 
     del annotation[node]
 
-    assert annotation.states[node] is AnnotationState.EMPTY
+    assert annotation.states[node] is EntryState.EMPTY
     with pytest.raises(KeyError):
         _ = annotation[node]
 
@@ -439,11 +440,11 @@ def test_annotation_delete_unset_node_raises_keyerror(annotation):
 def test_annotation_fail_marks_failed_and_clears_value(annotation):
     node = NodeId(1, 2)
     annotation[node] = "Databases"
-    assert annotation.states[node] is AnnotationState.COMPUTED
+    assert annotation.states[node] is EntryState.COMPUTED
 
     annotation.fail(node)
 
-    assert annotation.states[node] is AnnotationState.FAILED
+    assert annotation.states[node] is EntryState.FAILED
     with pytest.raises(KeyError):
         _ = annotation[node]
 
@@ -451,12 +452,12 @@ def test_annotation_fail_marks_failed_and_clears_value(annotation):
 def test_annotation_set_after_fail_overwrites_and_marks_computed(annotation):
     node = NodeId(1, 3)
     annotation.fail(node)
-    assert annotation.states[node] is AnnotationState.FAILED
+    assert annotation.states[node] is EntryState.FAILED
 
     annotation[node] = "Security"
 
     assert annotation[node] == "Security"
-    assert annotation.states[node] is AnnotationState.COMPUTED
+    assert annotation.states[node] is EntryState.COMPUTED
 
 
 def test_annotation_invalid_node_format_raises_keyerror(annotation):
@@ -490,8 +491,8 @@ def test_annotation_update_uses_mapping_protocol(annotation):
 
     assert annotation[NodeId(1, 0)] == "Topic-1"
     assert annotation[NodeId(0, 1)] == "Topic-2"
-    assert annotation.states[NodeId(1, 0)] is AnnotationState.COMPUTED
-    assert annotation.states[NodeId(0, 1)] is AnnotationState.COMPUTED
+    assert annotation.states[NodeId(1, 0)] is EntryState.COMPUTED
+    assert annotation.states[NodeId(0, 1)] is EntryState.COMPUTED
 
 
 def test_annotation_from_layered_list_populates_values_and_states(valid_cluster_tree):
@@ -507,9 +508,7 @@ def test_annotation_from_layered_list_populates_values_and_states(valid_cluster_
     for node in tree.nodes:
         assert annotation[node] == f"L{node.layer}-{node.cluster}"
 
-    assert all(
-        state is AnnotationState.COMPUTED for state in annotation.states.values()
-    )
+    assert all(state is EntryState.COMPUTED for state in annotation.states.values())
 
 
 def test_annotation_to_layered_list_round_trip(valid_cluster_tree):
@@ -638,7 +637,7 @@ def test_executor_in_place_failure_preserves_only_existing_values(valid_cluster_
     topic[precomputed_node] = original_value
     # empty_node is intentionally left EMPTY
 
-    store = AnnotationStore(tree, [topic])
+    store = Store(tree, [topic])
     executor = Executor(store)
 
     class AlwaysFailInPlaceAnnotator:
@@ -660,11 +659,11 @@ def test_executor_in_place_failure_preserves_only_existing_values(valid_cluster_
     assert all("RuntimeError: boom" in message for message in failures.values())
 
     # Precomputed value is preserved for in-place failure.
-    assert store["topic"].states[precomputed_node] is AnnotationState.COMPUTED
+    assert store["topic"].states[precomputed_node] is EntryState.COMPUTED
     assert store["topic"][precomputed_node] == original_value
 
     # Empty in-place value is marked failed on failure.
-    assert store["topic"].states[empty_node] is AnnotationState.FAILED
+    assert store["topic"].states[empty_node] is EntryState.FAILED
 
 
 class LayerSizeAnnotator:
@@ -709,8 +708,8 @@ def test_executor_multinode_failure_fails_every_node_of_the_group(topic_store):
     tree = topic_store.tree
     states = topic_store["layer_size"].states
     assert list(failures) == [tuple(tree.layer(1))]
-    assert all(states[node] is AnnotationState.FAILED for node in tree.layer(1))
-    assert all(states[node] is AnnotationState.COMPUTED for node in tree.layer(0))
+    assert all(states[node] is EntryState.FAILED for node in tree.layer(1))
+    assert all(states[node] is EntryState.COMPUTED for node in tree.layer(0))
 
 
 def test_executor_multinode_in_place_failure_keeps_computed_values(topic_store):
@@ -811,8 +810,8 @@ def test_executor_layer_in_place_failure_fails_only_nodes_without_a_value(
     Executor(topic_store).run(RewritesTopic(), nodes=topic_store.tree.layer(0))
 
     states = topic_store["topic"].states
-    assert states[NodeId(0, 0)] is AnnotationState.COMPUTED
-    assert states[NodeId(0, 3)] is AnnotationState.FAILED
+    assert states[NodeId(0, 0)] is EntryState.COMPUTED
+    assert states[NodeId(0, 3)] is EntryState.FAILED
 
 
 def test_executor_multinode_fails_a_node_left_out_of_the_result(topic_store):
@@ -826,7 +825,7 @@ def test_executor_multinode_fails_a_node_left_out_of_the_result(topic_store):
 
     failures = Executor(topic_store).run(LeavesOutOneNode())
 
-    assert topic_store["layer_size"].states[NodeId(0, 3)] is AnnotationState.FAILED
+    assert topic_store["layer_size"].states[NodeId(0, 3)] is EntryState.FAILED
     assert failures == {NodeId(0, 3): "'layer_size': no value returned"}
 
 
@@ -899,7 +898,7 @@ def test_executor_explicit_contract_with_node_output_dict(example_executor):
 
 def test_executor_explicit_contract_requires_output_types(valid_cluster_tree):
     tree = AnnotationTree(valid_cluster_tree)
-    store = AnnotationStore(tree, [])
+    store = Store(tree, [])
     executor = Executor(store)
 
     class MissingOutputTypeAnnotator:
@@ -1002,12 +1001,12 @@ def test_members_by_cluster_matches_a_scan_for_each_id():
 def test_store_from_clusterer_defaults_to_indices_only(
     two_layer_clusterer, subtopic_label_vector, cluster_label_vector
 ):
-    store = AnnotationStore.from_clusterer(two_layer_clusterer)
+    store = Store.from_clusterer(two_layer_clusterer)
 
     assert set(store) == {"cluster_object_indices"}
     assert store.tree == AnnotationTree.from_clusterer(two_layer_clusterer)
     for annotation in store.values():
-        assert all(s is AnnotationState.COMPUTED for s in annotation.states.values())
+        assert all(s is EntryState.COMPUTED for s in annotation.states.values())
     labels = [subtopic_label_vector, cluster_label_vector]
     for node in store.tree.nodes:
         expected = np.where(labels[node.layer] == node.cluster)[0]
@@ -1020,9 +1019,7 @@ def test_store_from_clusterer_computes_centroids_from_vectors(
     subtopic_centroid_vectors,
     cluster_centroid_vectors,
 ):
-    store = AnnotationStore.from_clusterer(
-        two_layer_clusterer, object_vectors=object_vectors
-    )
+    store = Store.from_clusterer(two_layer_clusterer, object_vectors=object_vectors)
 
     expected = [subtopic_centroid_vectors, cluster_centroid_vectors]
     for node in store.tree.nodes:
@@ -1034,9 +1031,7 @@ def test_store_from_clusterer_computes_centroids_from_vectors(
 def test_store_from_clusterer_adds_objects_and_vectors_when_given(
     two_layer_clusterer, all_sentences, object_vectors
 ):
-    store = AnnotationStore.from_clusterer(
-        two_layer_clusterer, all_sentences, object_vectors
-    )
+    store = Store.from_clusterer(two_layer_clusterer, all_sentences, object_vectors)
 
     assert set(store) == {
         "cluster_centroid",
@@ -1059,7 +1054,7 @@ def test_store_from_clusterer_accepts_any_iterable_of_objects(
         all_sentences, index=range(1000, 1000 + len(all_sentences))
     )
     for objects in (tuple(all_sentences), iter(all_sentences), shuffled_index):
-        store = AnnotationStore.from_clusterer(two_layer_clusterer, objects)
+        store = Store.from_clusterer(two_layer_clusterer, objects)
         for node in store.tree.nodes:
             indices = store.cluster_object_indices[node]
             assert store.cluster_objects[node] == [all_sentences[i] for i in indices]
@@ -1070,7 +1065,7 @@ def test_store_from_clusterer_holds_objects_by_reference(
 ):
     images = [np.zeros((8, 8)) for _ in all_sentences]
 
-    store = AnnotationStore.from_clusterer(two_layer_clusterer, images)
+    store = Store.from_clusterer(two_layer_clusterer, images)
 
     for node in store.tree.nodes:
         indices = store.cluster_object_indices[node]
@@ -1080,7 +1075,7 @@ def test_store_from_clusterer_holds_objects_by_reference(
 def test_store_from_clusterer_accepts_vectors_as_lists(
     two_layer_clusterer, object_vectors
 ):
-    store = AnnotationStore.from_clusterer(
+    store = Store.from_clusterer(
         two_layer_clusterer, object_vectors=object_vectors.tolist()
     )
 
@@ -1096,7 +1091,7 @@ def test_store_from_clusterer_omits_noise_points(
     noisy[[0, 7, 100]] = -1
     two_layer_clusterer.cluster_layers_[0].cluster_labels = noisy
 
-    store = AnnotationStore.from_clusterer(two_layer_clusterer)
+    store = Store.from_clusterer(two_layer_clusterer)
 
     in_a_node = np.concatenate(
         [store.cluster_object_indices[n] for n in store.tree.layer(0)]
@@ -1106,7 +1101,7 @@ def test_store_from_clusterer_omits_noise_points(
 
 
 def test_store_from_clusterer_runs_under_executor(two_layer_clusterer):
-    store = AnnotationStore.from_clusterer(two_layer_clusterer)
+    store = Store.from_clusterer(two_layer_clusterer)
 
     class CountAnnotator:
         inputs = ("cluster_object_indices",)
@@ -1128,7 +1123,7 @@ def test_store_from_clusterer_with_real_clusterer(
         clusterable_vectors, object_vectors, show_progress_bar=False, verbose=False
     )
 
-    store = AnnotationStore.from_clusterer(clusterer, all_sentences, object_vectors)
+    store = Store.from_clusterer(clusterer, all_sentences, object_vectors)
 
     assert store.tree.n_layers == len(clusterer.cluster_layers_)
     for node in store.tree.nodes:
@@ -1141,14 +1136,14 @@ def test_store_from_clusterer_rejects_unfitted_clusterer(two_layer_clusterer):
     del two_layer_clusterer.cluster_layers_
 
     with pytest.raises(NotFittedError, match="cluster_layers_"):
-        AnnotationStore.from_clusterer(two_layer_clusterer)
+        Store.from_clusterer(two_layer_clusterer)
 
 
 def test_store_from_clusterer_rejects_one_dimensional_vectors(
     two_layer_clusterer, all_sentences
 ):
     with pytest.raises(ValueError, match="2-dimensional"):
-        AnnotationStore.from_clusterer(
+        Store.from_clusterer(
             two_layer_clusterer, object_vectors=np.zeros(len(all_sentences))
         )
 
@@ -1157,16 +1152,14 @@ def test_store_from_clusterer_rejects_wrong_object_count(
     two_layer_clusterer, all_sentences
 ):
     with pytest.raises(ValueError, match="objects for"):
-        AnnotationStore.from_clusterer(two_layer_clusterer, all_sentences[:-1])
+        Store.from_clusterer(two_layer_clusterer, all_sentences[:-1])
 
 
 def test_store_from_clusterer_rejects_wrong_vector_count(
     two_layer_clusterer, object_vectors
 ):
     with pytest.raises(ValueError, match="object vectors in a 2-dimensional"):
-        AnnotationStore.from_clusterer(
-            two_layer_clusterer, object_vectors=object_vectors[:-1]
-        )
+        Store.from_clusterer(two_layer_clusterer, object_vectors=object_vectors[:-1])
 
 
 def test_store_from_clusterer_rejects_label_beyond_the_tree(
@@ -1177,7 +1170,7 @@ def test_store_from_clusterer_rejects_label_beyond_the_tree(
     two_layer_clusterer.cluster_layers_[1].cluster_labels = bad
 
     with pytest.raises(ValueError, match=r"labels not in the tree: \[9\]"):
-        AnnotationStore.from_clusterer(two_layer_clusterer)
+        Store.from_clusterer(two_layer_clusterer)
 
 
 def test_store_from_clusterer_rejects_layer_length_mismatch(
@@ -1186,27 +1179,27 @@ def test_store_from_clusterer_rejects_layer_length_mismatch(
     two_layer_clusterer.cluster_layers_[1].cluster_labels = cluster_label_vector[:-1]
 
     with pytest.raises(ValueError, match="layer 1 has .* labels but layer 0 has"):
-        AnnotationStore.from_clusterer(two_layer_clusterer)
+        Store.from_clusterer(two_layer_clusterer)
 
 
 def test_store_from_clusterer_rejects_layer_count_mismatch(two_layer_clusterer):
     two_layer_clusterer.cluster_layers_ = two_layer_clusterer.cluster_layers_[:1]
 
     with pytest.raises(ValueError, match="1 cluster layers but its tree has 2"):
-        AnnotationStore.from_clusterer(two_layer_clusterer)
+        Store.from_clusterer(two_layer_clusterer)
 
 
 def test_store_from_clusterer_rejects_non_contiguous_cluster_ids(two_layer_clusterer):
     two_layer_clusterer.cluster_tree_[(1, 1)].remove((0, 7))
 
     with pytest.raises(InvalidAnnotationTree):
-        AnnotationStore.from_clusterer(two_layer_clusterer)
+        Store.from_clusterer(two_layer_clusterer)
 
 
 def test_store_from_clusterer_shares_vectors_by_default(
     two_layer_clusterer, object_vectors
 ):
-    store = AnnotationStore.from_clusterer(
+    store = Store.from_clusterer(
         two_layer_clusterer,
         object_vectors=object_vectors,
     )
@@ -1218,7 +1211,7 @@ def test_store_from_clusterer_shares_vectors_by_default(
 
 
 def test_store_from_clusterer_can_copy_vectors(two_layer_clusterer, object_vectors):
-    store = AnnotationStore.from_clusterer(
+    store = Store.from_clusterer(
         two_layer_clusterer,
         object_vectors=object_vectors,
         copy_vectors=True,
@@ -1253,9 +1246,7 @@ def exemplar_annotator(request, object_vectors):
 def test_store_from_clusterer_feeds_the_exemplar_annotators(
     two_layer_clusterer, all_sentences, object_vectors, exemplar_annotator
 ):
-    store = AnnotationStore.from_clusterer(
-        two_layer_clusterer, all_sentences, object_vectors
-    )
+    store = Store.from_clusterer(two_layer_clusterer, all_sentences, object_vectors)
 
     failures = Executor(store).run(exemplar_annotator)
 
@@ -1279,9 +1270,7 @@ def test_store_from_clusterer_empty_cluster_has_nan_centroid_and_is_skipped(
     emptied = subtopic_label_vector.copy()
     emptied[emptied == 0] = -1
     two_layer_clusterer.cluster_layers_[0].cluster_labels = emptied
-    store = AnnotationStore.from_clusterer(
-        two_layer_clusterer, all_sentences, object_vectors
-    )
+    store = Store.from_clusterer(two_layer_clusterer, all_sentences, object_vectors)
 
     empty_node = NodeId(0, 0)
     assert len(store.cluster_object_indices[empty_node]) == 0
@@ -1373,7 +1362,7 @@ def test_multinode_output_fail_fails_every_node_by_default(annotation):
 
     MultiNodeOutput().fail(annotation, group)
 
-    assert all(annotation.states[n] is AnnotationState.FAILED for n in group)
+    assert all(annotation.states[n] is EntryState.FAILED for n in group)
 
 
 def test_multinode_output_fail_can_keep_computed_values(annotation):
@@ -1381,8 +1370,8 @@ def test_multinode_output_fail_can_keep_computed_values(annotation):
 
     MultiNodeOutput().fail(annotation, (NodeId(0, 0), NodeId(0, 1)), keep_computed=True)
 
-    assert annotation.states[NodeId(0, 0)] is AnnotationState.COMPUTED
-    assert annotation.states[NodeId(0, 1)] is AnnotationState.FAILED
+    assert annotation.states[NodeId(0, 0)] is EntryState.COMPUTED
+    assert annotation.states[NodeId(0, 1)] is EntryState.FAILED
 
 
 def test_multinode_output_write_returns_the_nodes_without_a_value(annotation):
@@ -1438,7 +1427,7 @@ def test_multinode_input_reads_over_another_inputs_groups(annotation):
     tree = annotation.tree
     a = _fill(Annotation("a", tree), tree.nodes)
     b = _fill(Annotation("b", tree), tree.nodes)
-    store = AnnotationStore(tree, [a, b])
+    store = Store(tree, [a, b])
 
     assert Executor(store).run(_PairAnnotator()) == {}
     assert store["out"][NodeId(1, 2)] == ("a(1, 2)", "b(1, 2)")
@@ -1454,7 +1443,7 @@ class _UngroupedAnnotator:
 
 
 def test_grouped_input_without_groups_is_rejected(annotation):
-    store = AnnotationStore(annotation.tree, [_fill(annotation, annotation.tree.nodes)])
+    store = Store(annotation.tree, [_fill(annotation, annotation.tree.nodes)])
 
     with pytest.raises(ValueError, match="gathered over groups"):
         Executor(store).run(_UngroupedAnnotator())
@@ -1502,12 +1491,12 @@ class TestBaseAnnotation:
 
         annotation[node] = "value"
 
-        assert states[node] is AnnotationState.COMPUTED
+        assert states[node] is EntryState.COMPUTED
         with pytest.raises(TypeError):
-            states[node] = AnnotationState.EMPTY
+            states[node] = EntryState.EMPTY
 
 
-class TestAnnotationStateTransitions:
+class TestEntryStateTransitions:
     def test_reset_clears_computed_value(self, valid_cluster_tree):
         annotation = Annotation("topics", AnnotationTree(valid_cluster_tree))
         node = NodeId(0, 0)
@@ -1515,7 +1504,7 @@ class TestAnnotationStateTransitions:
 
         annotation.reset(node)
 
-        assert annotation.states[node] is AnnotationState.EMPTY
+        assert annotation.states[node] is EntryState.EMPTY
         assert node not in annotation
         with pytest.raises(KeyError):
             _ = annotation[node]
@@ -1527,7 +1516,7 @@ class TestAnnotationStateTransitions:
 
         annotation.reset(node)
 
-        assert annotation.states[node] is AnnotationState.EMPTY
+        assert annotation.states[node] is EntryState.EMPTY
 
     def test_fail_discards_computed_value(self, valid_cluster_tree):
         annotation = Annotation("topics", AnnotationTree(valid_cluster_tree))
@@ -1536,7 +1525,7 @@ class TestAnnotationStateTransitions:
 
         annotation.fail(node)
 
-        assert annotation.states[node] is AnnotationState.FAILED
+        assert annotation.states[node] is EntryState.FAILED
         assert node not in annotation
         with pytest.raises(KeyError):
             _ = annotation[node]
@@ -1548,7 +1537,7 @@ class TestAnnotationStateTransitions:
         with pytest.raises(KeyError):
             del annotation[node]
 
-        assert annotation.states[node] is AnnotationState.EMPTY
+        assert annotation.states[node] is EntryState.EMPTY
 
     def test_delete_failed_node_raises_keyerror(self, valid_cluster_tree):
         annotation = Annotation("topics", AnnotationTree(valid_cluster_tree))
@@ -1558,15 +1547,14 @@ class TestAnnotationStateTransitions:
         with pytest.raises(KeyError):
             del annotation[node]
 
-        assert annotation.states[node] is AnnotationState.FAILED
+        assert annotation.states[node] is EntryState.FAILED
 
 
 class TestIndexedAnnotation:
     def test_initial_state_is_empty(self, tree, indexed_annotation):
         assert len(indexed_annotation) == 0
         assert all(
-            state is AnnotationState.EMPTY
-            for state in indexed_annotation.states.values()
+            state is EntryState.EMPTY for state in indexed_annotation.states.values()
         )
         with pytest.raises(KeyError):
             _ = indexed_annotation[tree.nodes[0]]
@@ -1658,13 +1646,13 @@ class TestIndexedAnnotation:
 
         del indexed_annotation[node]
 
-        assert indexed_annotation.states[node] is AnnotationState.EMPTY
+        assert indexed_annotation.states[node] is EntryState.EMPTY
         with pytest.raises(KeyError):
             _ = indexed_annotation[node]
 
         indexed_annotation.set_indices(node, [2])
         indexed_annotation.reset(node)
-        assert indexed_annotation.states[node] is AnnotationState.EMPTY
+        assert indexed_annotation.states[node] is EntryState.EMPTY
         with pytest.raises(KeyError):
             _ = indexed_annotation[node]
 
@@ -1674,7 +1662,7 @@ class TestIndexedAnnotation:
 
         indexed_annotation.fail(node)
 
-        assert indexed_annotation.states[node] is AnnotationState.FAILED
+        assert indexed_annotation.states[node] is EntryState.FAILED
         assert node not in indexed_annotation
         with pytest.raises(KeyError):
             _ = indexed_annotation[node]
@@ -1824,12 +1812,71 @@ class TestIndexedAnnotation:
             indexed.check_layer_partitions()
 
 
-class TestAnnotationStoreWithIndexedAnnotation:
+class TestEntryKinds:
+    def test_annotations(self, tree, indexed_annotation):
+        assert Annotation("a", tree).kind == "annotation"
+        assert indexed_annotation.kind == "annotation"
+
+    def test_corpus_entry(self):
+        assert CorpusEntry("c").kind == "corpus"
+
+
+class TestCorpusEntry:
+    def test_starts_empty_without_a_value(self):
+        entry = CorpusEntry("null_topic")
+        assert entry.state is EntryState.EMPTY
+        assert entry.failure_reason is None
+        with pytest.raises(KeyError):
+            entry.value
+
+    def test_computed_when_made_with_a_value(self):
+        entry = CorpusEntry("keyphrase_list", ["a", "b"])
+        assert entry.state is EntryState.COMPUTED
+        assert entry.value == ["a", "b"]
+
+    def test_none_is_a_value(self):
+        entry = CorpusEntry("x", None)
+        assert entry.state is EntryState.COMPUTED
+        assert entry.value is None
+
+    def test_write_replaces_the_value(self):
+        entry = CorpusEntry("x", 1)
+        entry.write(2)
+        assert entry.value == 2
+
+    def test_fail_discards_the_value(self):
+        entry = CorpusEntry("x", 1)
+        entry.fail("embedder timed out")
+        assert entry.state is EntryState.FAILED
+        assert entry.failure_reason == "embedder timed out"
+        with pytest.raises(KeyError):
+            entry.value
+
+    def test_write_after_fail_clears_the_failure_reason(self):
+        entry = CorpusEntry("x")
+        entry.fail("boom")
+        entry.write(1)
+        assert entry.state is EntryState.COMPUTED
+        assert entry.failure_reason is None
+
+    def test_reset(self):
+        entry = CorpusEntry("x", 1)
+        entry.reset()
+        assert entry.state is EntryState.EMPTY
+        assert entry.failure_reason is None
+        with pytest.raises(KeyError):
+            entry.value
+
+    def test_repr(self):
+        assert repr(CorpusEntry("x", 1)) == "CorpusEntry(name='x', state=computed)"
+
+
+class TestStoreWithIndexedAnnotation:
     def test_store_accepts_indexed_annotation(self, tree):
         indexed = IndexedAnnotation("objects", {}, list("abcdefgh"), tree=tree)
         indexed.set_indices(tree.nodes[0], [0, 1])
 
-        store = AnnotationStore(tree, [indexed])
+        store = Store(tree, [indexed])
 
         assert store["objects"] is indexed
         assert store.objects is indexed
@@ -1844,14 +1891,14 @@ class TestAnnotationStoreWithIndexedAnnotation:
         indexed = IndexedAnnotation("objects", {}, [1, 2], tree=other_tree)
 
         with pytest.raises(ValueError):
-            AnnotationStore(tree, [indexed])
+            Store(tree, [indexed])
 
     def test_store_replacement_accepts_indexed_annotation(
         self, indexed_annotation, tree
     ):
         first = Annotation("selected", tree)
         second = indexed_annotation
-        store = AnnotationStore(tree, [first])
+        store = Store(tree, [first])
 
         store.add(second, replace=True)
 
@@ -1860,7 +1907,74 @@ class TestAnnotationStoreWithIndexedAnnotation:
     def test_store_rejects_non_annotation(self, tree):
 
         with pytest.raises(TypeError):
-            AnnotationStore(tree, [object()])
+            Store(tree, [object()])
+
+
+class TestStoreWithCorpusEntries:
+    def test_holds_both_kinds(self, tree):
+        annotation = Annotation("keyphrases", tree)
+        entry = CorpusEntry("keyphrase_list", ["a"])
+        store = Store(tree, [annotation, entry])
+
+        assert store["keyphrases"] is annotation
+        assert store.keyphrase_list is entry
+        assert store.keyphrase_list.value == ["a"]
+        assert list(store) == ["keyphrases", "keyphrase_list"]
+        assert len(store) == 2
+        assert "keyphrase_list" in store
+        assert store.get("missing") is None
+
+    def test_one_namespace_for_both_kinds(self, tree):
+        store = Store(tree)
+        store.add(Annotation("keyphrases", tree))
+        with pytest.raises(ValueError, match="already in the store"):
+            store.add(CorpusEntry("keyphrases", []))
+
+        store.add(CorpusEntry("keyphrase_list", []))
+        with pytest.raises(ValueError, match="already in the store"):
+            store.add(Annotation("keyphrase_list", tree))
+
+    def test_replace_keeps_the_kind(self, tree):
+        store = Store(tree)
+        store.add(CorpusEntry("x", 1))
+        store.add(CorpusEntry("x", 2), replace=True)
+        assert store.x.value == 2
+
+        with pytest.raises(TypeError, match="can't be replaced"):
+            store.add(Annotation("x", tree), replace=True)
+
+    def test_rejects_objects_that_only_look_like_entries(self, tree):
+        class Imitation:
+            name = "fake"
+            kind = "annotation"
+
+        with pytest.raises(TypeError, match="BaseAnnotation"):
+            Store(tree).add(Imitation())
+
+    def test_attribute_collision(self, tree):
+        with pytest.raises(ValueError, match="collides"):
+            Store(tree).add(CorpusEntry("add", 1))
+
+    def test_node_views_cover_annotations_only(self, tree):
+        a = Annotation("a", tree)
+        a[NodeId(0, 0)] = "x"
+        store = Store(tree, [a, CorpusEntry("c", 1)])
+
+        assert store.node((0, 0)) == {"a": "x"}
+        assert store.node_states((0, 0)) == {"a": EntryState.COMPUTED}
+        assert store.nodes([(0, 0), (0, 1)]) == {
+            NodeId(0, 0): {"a": "x"},
+            NodeId(0, 1): {},
+        }
+        assert store.layer(1) == {node: {} for node in tree.layer(1)}
+
+    def test_repr(self, tree):
+        assert repr(Store(tree)) == "Store(empty)"
+
+        a = Annotation("a", tree)
+        a[NodeId(0, 0)] = "x"
+        store = Store(tree, [a, CorpusEntry("c", 1), CorpusEntry("d")])
+        assert repr(store) == "Store(a[1/12], c[computed], d[empty])"
 
 
 class TestExecutorWithIndexedAnnotation:
@@ -1869,7 +1983,7 @@ class TestExecutorWithIndexedAnnotation:
         for node in tree.nodes:
             indexed.set_indices(node, [node.cluster])
 
-        store = AnnotationStore(tree, [indexed])
+        store = Store(tree, [indexed])
 
         class CountMembers:
             inputs = ("members",)
@@ -1889,7 +2003,7 @@ class TestExecutorWithIndexedAnnotation:
     def test_indexed_annotation_cannot_be_executor_output(
         self, indexed_annotation, tree
     ):
-        store = AnnotationStore(tree, [indexed_annotation])
+        store = Store(tree, [indexed_annotation])
 
         class WriteIndexedOutput:
             inputs = ()
@@ -1903,7 +2017,7 @@ class TestExecutorWithIndexedAnnotation:
             Executor(store).run(WriteIndexedOutput())
 
     def test_invalid_later_output_name_does_not_partially_modify_store(self, tree):
-        store = AnnotationStore(tree, [])
+        store = Store(tree, [])
 
         class TwoOutputs:
             inputs = ()
@@ -1920,6 +2034,59 @@ class TestExecutorWithIndexedAnnotation:
             Executor(store).run(TwoOutputs())
 
         assert "created_first" not in store
+
+
+class TestExecutorWithCorpusEntries:
+    class Shout:
+        inputs = ("topic",)
+        outputs = ("loud",)
+        algorithm_type = "node-node"
+
+        def annotate(self, unit, topic):
+            return {"loud": topic.upper()}
+
+    class WritesCorpusName:
+        inputs = ()
+        outputs = ("vocab",)
+        algorithm_type = "node-node"
+
+        def annotate(self, unit):
+            return {"vocab": 1}
+
+    class ReadsCorpusName:
+        inputs = ("vocab",)
+        outputs = ("loud",)
+        algorithm_type = "node-node"
+
+        def annotate(self, unit, vocab):
+            return {"loud": 1}
+
+    class OptionallyReadsCorpusName:
+        inputs = ("topic",)
+        optional_inputs = ("vocab",)
+        outputs = ("loud",)
+        algorithm_type = "node-node"
+
+        def annotate(self, unit, topic, vocab=None):
+            return {"loud": topic}
+
+    @pytest.fixture
+    def store(self, topic_store):
+        topic_store.add(CorpusEntry("vocab", ["a", "b"]))
+        return topic_store
+
+    def test_runs_annotators_alongside_corpus_entries(self, store):
+        failures = Executor(store).run(self.Shout())
+
+        assert failures == {}
+        assert store.loud[NodeId(0, 0)] == "T0-0"
+        assert store.loud[NodeId(1, 2)] == "T1-2"
+        assert store.vocab.value == ["a", "b"]
+
+    def test_rejects_output_named_like_a_corpus_entry(self, store):
+        with pytest.raises(TypeError, match="not an annotation"):
+            Executor(store).run(self.WritesCorpusName())
+        assert store.vocab.value == ["a", "b"]
 
 
 class TestRunner:

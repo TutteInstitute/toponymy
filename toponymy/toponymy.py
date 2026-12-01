@@ -8,7 +8,7 @@ from sklearn.utils.validation import check_is_fitted
 from tqdm.auto import tqdm
 
 
-from toponymy.annotation import Annotator, AnnotationStore, Executor
+from toponymy.annotation import Annotator, Store, Executor
 from toponymy.clustering import ToponymyClusterer, Clusterer
 from toponymy.embedding_wrappers import TextEmbedderProtocol
 from toponymy.exemplar_texts import exemplar_annotator
@@ -148,7 +148,7 @@ class Toponymy:
         A list of ClusterLayer objects that represent the layers of the topic model.
     cluster_tree_: dict
         A dictionary that represents the tree of clusters.
-    store_: AnnotationStore
+    store_: Store
         The annotations computed for the nodes of the cluster tree.
     object_x_keyphrase_matrix_: np.array
         A numpy array of shape=(number_of_objects, number_of_keyphrases) that represents the objects and their keyphrases.
@@ -431,7 +431,7 @@ class Toponymy:
 
         self._sync_layer_runtime_config()
 
-        self.store_ = AnnotationStore.from_clusterer(self, objects, embedding_vectors)
+        self.store_ = Store.from_clusterer(self, objects, embedding_vectors)
         executor = Executor(self.store_)
 
         # Initialize other data structures

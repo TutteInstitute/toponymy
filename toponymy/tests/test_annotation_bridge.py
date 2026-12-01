@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from toponymy._annotation_bridge import copy_layers_to_store
-from toponymy.annotation import Annotation, AnnotationStore, AnnotationTree
+from toponymy.annotation import Annotation, Store, AnnotationTree
 from toponymy.cluster_layer import ClusterLayerSummaryText, ClusterLayerText
 from toponymy.clustering import build_cluster_tree, centroids_from_labels
 from toponymy.exemplar_texts import DiverseExemplarAnnotator, diverse_exemplars
@@ -73,7 +73,7 @@ def make_prefit_clusterer(fitted_clusterer, object_vectors):
 
 def test_copy_layers_to_store_fills_only_nodes_no_annotator_computed():
     tree = AnnotationTree({(1, 0): [(0, 0), (0, 1)]})
-    store = AnnotationStore(tree)
+    store = Store(tree)
     keyphrases = Annotation("keyphrases", tree)
     keyphrases[(0, 0)] = ["annotated"]
     store.add(keyphrases)
