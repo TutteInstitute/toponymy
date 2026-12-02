@@ -1,20 +1,22 @@
-from typing import Literal
-import pytest
-import json
-import numpy as np
-from toponymy.exemplar_texts import (
-    calculate_gains_,
-    calculate_gains_sparse_,
-    random_exemplars,
-    diverse_exemplars,
-    submodular_selection_exemplars,
-)
 from pathlib import Path
+from typing import Literal
+import json
+import pytest
+
+import numpy as np
 from scipy.sparse import csr_matrix
 import sentence_transformers
 
+from toponymy.annotation import AnnotationTree, Annotation, Store, NodeId
 from toponymy.clustering import (
     centroids_from_labels,
+)
+from toponymy.exemplar_texts import (
+    calculate_gains_,
+    calculate_gains_sparse_,
+    diverse_exemplars,
+    random_exemplars,
+    submodular_selection_exemplars,
 )
 
 
@@ -239,7 +241,6 @@ def test_random_exemplars_match_legacy(
 
 
 def _single_layer_store(labels, objects, vectors, centroids):
-    from toponymy.annotation import AnnotationTree, Annotation, AnnotationStore, NodeId
 
     n_clusters = labels.max() + 1
     tree = AnnotationTree({NodeId(1, 0): [NodeId(0, c) for c in range(n_clusters)]})
@@ -258,7 +259,7 @@ def _single_layer_store(labels, objects, vectors, centroids):
         annotations["cluster_object_vectors"][0, c] = vectors[mask]
         annotations["cluster_object_indices"][0, c] = np.where(mask)[0]
         annotations["cluster_centroid"][0, c] = centroids[c]
-    return AnnotationStore(tree, list(annotations.values()))
+    return Store(tree, list(annotations.values()))
 
 
 @pytest.mark.parametrize(

@@ -101,7 +101,7 @@ def _check_clusterer_inputs(
     objects: Iterable[Any] | None,
     object_vectors: np.ndarray | None,
 ) -> tuple[AnnotationTree, list[np.ndarray], list[Any] | None, np.ndarray | None]:
-    """Validate the inputs of AnnotationStore.from_clusterer.
+    """Validate the inputs of Store.from_clusterer.
 
     Returns the tree, each layer's labels, and the objects and vectors as a list
     and a 2-D array (or None).
