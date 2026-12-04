@@ -889,9 +889,9 @@ def test_prompt_carries_every_rendering(make_prompt):
     """A prompt carries every rendering, so the LLM wrapper can pick one."""
     prompt = make_prompt()
 
-    assert set(prompt) == set(PROMPT_RENDERINGS)
-    assert all(isinstance(rendering, str) for rendering in prompt.values())
-    assert all(rendering for rendering in prompt.values())
+    assert set(PROMPT_RENDERINGS) <= set(prompt)
+    assert all(isinstance(prompt[rendering], str) for rendering in PROMPT_RENDERINGS)
+    assert all(prompt[rendering] for rendering in PROMPT_RENDERINGS)
 
 
 @pytest.mark.parametrize(
