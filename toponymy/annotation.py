@@ -43,15 +43,13 @@ from toponymy._utils import run_async
 
 T = TypeVar("T")
 
-NODE_NODE = "node-node"
 _RESERVED = {
     "annotate",
     "inputs",
     "optional_inputs",
     "outputs",
-    "algorithm_type",
-    "algorithm_input_type",
-    "algorithm_output_type",
+    "input_specs",
+    "output_spec",
 }
 
 
@@ -1315,11 +1313,15 @@ class Annotator(Protocol):
         computed for a unit, otherwise that unit is recorded as failed.
     outputs : Sequence[str]
         Names of the annotations ``annotate`` produces.
-    algorithm_type : str or Mapping
-        The shorthand contract. Either a string ``"<input kind>-<output kind>"``
-        such as ``"node-node"``, applied to every input, or a mapping
-        ``{input name: (input kind, output kind)}`` with one entry for each name in
-        ``inputs`` and ``optional_inputs``. All the output kinds must be the same.
+    input_specs : str, InputSpec or Mapping, optional
+        How each input is read. A string naming an input spec (such as ``"node"``)
+        or an ``InputSpec`` instance applies to every name in ``inputs`` and
+        ``optional_inputs``; a mapping gives one for each of those names.
+        Defaults to ``"node"``.
+    output_spec : str or OutputSpec, optional
+        How outputs are written: ``"node"`` (one value per node) or
+        ``"multinode"`` (one mapping of node to value for each group), or an
+        ``OutputSpec`` instance. Defaults to ``"node"``.l_inputs``. All the output kinds must be the same.
 
     The following are not declared on the protocol because they can be omitted:
 
@@ -1330,16 +1332,10 @@ class Annotator(Protocol):
         What the annotator is for, ``None`` if omitted. ``"exemplar"`` marks an annotator
         that selects exemplars; ``Toponymy`` gives one with an unset ``null_topic``
         the mean embedding vector.
-    algorithm_input_type, algorithm_output_type : Mapping, str
-        The explicit contract, an alternative to ``algorithm_type`` that must define
-        both. ``algorithm_input_type`` maps each name in ``inputs`` and
-        ``optional_inputs`` to an input kind. ``algorithm_output_type`` is an output
-        kind, or a mapping from each name in ``outputs`` to one, all the same. If both
-        forms are defined, ``algorithm_type`` is used and a warning is issued.
 
     Notes
     -----
-    An input kind is a string or an ``InputSpec`` instance. Use an instance to set
+    An input spec given by a name (a string) or an ``InputSpec`` instance. Use an instance to set
     options such as ``source`` and ``from_output`` (read an output of the same run).
 
     - ``"node"``: the annotation's value at the unit.
@@ -1350,14 +1346,12 @@ class Annotator(Protocol):
       groups; without ``groups`` it is gathered over another input's groups.
     - ``"layer"``: a mapping of the values for the selected nodes of a layer, with
       one ``annotate`` call per layer. See ``LayerInput``.
-
-    An output kind is ``"node"`` (one value per node) or ``"multinode"`` (one mapping
-    of node to value for each group).
     """
 
     inputs: Sequence[str]
     outputs: Sequence[str]
-    algorithm_type: Any
+    input_specs: Any = "node"
+    output_spec: Any = "node"
     execution_mode: str = "sync"
     execution_strategy: ExecutionStrategy = SequentialExecutionStrategy()
 
@@ -1600,8 +1594,12 @@ class PrepareMethodNodeInput(InputSpec):
         return prepared
 
 
+class OutputSpec:
+    """Base of every output spec: how an annotator's results are written."""
+
+
 @dataclass(frozen=True)
-class NodeOutput:
+class NodeOutput(OutputSpec):
     def write(self, annotation, unit, value):
         """Write the value at the node; return () since no node is left without one."""
         annotation[unit] = value
@@ -1614,7 +1612,7 @@ class NodeOutput:
 
 
 @dataclass(frozen=True)
-class MultiNodeOutput:
+class MultiNodeOutput(OutputSpec):
     def write(self, annotation, unit, values):
         """Write the values for nodes of the group; return the nodes left without one."""
         for node in values:
@@ -1645,39 +1643,20 @@ OUTPUT_SPECS = {
     "multinode": MultiNodeOutput,
 }
 
-
-def _normalize_output_spec(output_spec):
-    if isinstance(output_spec, str):
-        try:
-            return OUTPUT_SPECS[output_spec]()
-        except KeyError as e:
-            raise ValueError(f"unknown output spec {output_spec!r}") from e
-    return output_spec
+_REPLACED_CONTRACT_FIELDS = (
+    "algorithm_type",
+    "algorithm_input_type",
+    "algorithm_output_type",
+)
 
 
-def _resolve_algorithm_contract(annotator):
-    has_algorithm_type = hasattr(annotator, "algorithm_type")
-    has_algorithm_input_type = hasattr(annotator, "algorithm_input_type")
-    has_algorithm_output_type = hasattr(annotator, "algorithm_output_type")
-
-    if has_algorithm_type:
-        return "shorthand", getattr(annotator, "algorithm_type")
-
-    if has_algorithm_input_type or has_algorithm_output_type:
-        if not (has_algorithm_input_type and has_algorithm_output_type):
-            raise TypeError(
-                "explicit algorithm contract requires both algorithm_input_type "
-                "and algorithm_output_type"
-            )
-        return "explicit", (
-            getattr(annotator, "algorithm_input_type"),
-            getattr(annotator, "algorithm_output_type"),
+def _reject_replaced_contract_fields(source):
+    stale = [name for name in _REPLACED_CONTRACT_FIELDS if hasattr(source, name)]
+    if stale:
+        raise TypeError(
+            f"{type(source).__name__} defines {stale}, which were replaced by "
+            "input_specs and output_spec"
         )
-
-    raise TypeError(
-        "an Annotator needs either algorithm_type or "
-        "(algorithm_input_type and algorithm_output_type)"
-    )
 
 
 def _validate_annotator_contract(annotator):
@@ -1685,105 +1664,93 @@ def _validate_annotator_contract(annotator):
     missing = [name for name in required if not hasattr(annotator, name)]
     if missing:
         raise TypeError(
-            "an Annotator needs inputs, outputs, annotate, and algorithm "
-            f"contract fields; missing {missing}"
+            f"an Annotator needs inputs, outputs and annotate; missing {missing}"
         )
     if not callable(getattr(annotator, "annotate", None)):
         raise TypeError("annotator.annotate must be callable")
-
-    return _resolve_algorithm_contract(annotator)
-
-
-def _has_both_algorithm_contract_forms(annotator) -> bool:
-    return (
-        hasattr(annotator, "algorithm_type")
-        and hasattr(annotator, "algorithm_input_type")
-        and hasattr(annotator, "algorithm_output_type")
-    )
+    _reject_replaced_contract_fields(annotator)
 
 
-def parse_algorithm_type(annotator, *, resolved_contract=None):
-    """Given an annotator, format the algorithm_type in the canonical form:
-    return ({input_name: InputSpec}, output_spec)."""
-    names = tuple(annotator.inputs) + tuple(getattr(annotator, "optional_inputs", ()))
-    mode, algorithm_contract = (
-        resolved_contract
-        if resolved_contract is not None
-        else _resolve_algorithm_contract(annotator)
-    )
-
-    if mode == "shorthand":
-        algorithm_type = algorithm_contract
-
-        if isinstance(algorithm_type, str):
-            lhs, rhs = algorithm_type.split("-")
-            specs = {
-                name: (INPUT_SPECS[lhs]() if isinstance(lhs, str) else lhs)
-                for name in names
-            }
-            for name, spec in specs.items():
-                if spec.source is not None and spec.from_output is not None:
-                    raise ValueError(
-                        f"input {name!r} can't set both source and from_output"
-                    )
-            return specs, _normalize_output_spec(rhs)
-
-        if set(algorithm_type) != set(names):
+def _make_input_spec(value):
+    if isinstance(value, str):
+        try:
+            return INPUT_SPECS[value]()
+        except KeyError:
             raise ValueError(
-                f"algorithm_type keys {sorted(algorithm_type)} must match "
-                f"inputs + optional_inputs {sorted(names)}"
-            )
-
-        specs, output_specs = {}, set()
-        for name, (lhs, rhs) in algorithm_type.items():
-            spec = INPUT_SPECS[lhs]() if isinstance(lhs, str) else lhs
-            if spec.source is not None and spec.from_output is not None:
-                raise ValueError(
-                    f"input {name!r} can't set both source and from_output"
-                )
-            specs[name] = spec
-            output_specs.add(_normalize_output_spec(rhs))
-
-        if len(output_specs) != 1:
-            raise ValueError(
-                f"all inputs must have the same kind of output, got {output_specs}"
-            )
-        return specs, output_specs.pop()
-
-    algorithm_input_type, algorithm_output_type = algorithm_contract
-
-    if set(algorithm_input_type) != set(names):
-        raise ValueError(
-            f"algorithm_input_type keys {sorted(algorithm_input_type)} must match "
-            f"inputs + optional_inputs {sorted(names)}"
+                f"unknown input spec {value!r}; expected one of "
+                f"{sorted(INPUT_SPECS)} or an InputSpec instance"
+            ) from None
+    if not isinstance(value, InputSpec):
+        raise TypeError(
+            "an input spec must be a string or an InputSpec instance, " f"got {value!r}"
         )
+    return value
 
-    specs = {}
-    for name, lhs in algorithm_input_type.items():
-        spec = INPUT_SPECS[lhs]() if isinstance(lhs, str) else lhs
+
+def _parse_input_specs(source, default):
+    # check names
+    inputs = tuple(source.inputs)
+    optional_inputs = tuple(getattr(source, "optional_inputs", ()))
+    for label, names in (("inputs", inputs), ("optional_inputs", optional_inputs)):
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"{label} has duplicate names: {duplicates}")
+    both = sorted(set(inputs) & set(optional_inputs))
+    if both:
+        raise ValueError(f"names in both inputs and optional_inputs: {both}")
+    names = inputs + optional_inputs
+
+    input_specs = getattr(source, "input_specs", default)
+
+    if isinstance(input_specs, Mapping):
+        missing = sorted(set(names) - set(input_specs))
+        unknown = sorted(set(input_specs) - set(names))
+        if missing or unknown:
+            raise ValueError(
+                "input_specs must give one input spec per input; "
+                f"missing {missing}, unknown {unknown}"
+            )
+        specs = {name: _make_input_spec(input_specs[name]) for name in names}
+    else:
+        specs = {name: _make_input_spec(input_specs) for name in names}
+
+    for name, spec in specs.items():
         if spec.source is not None and spec.from_output is not None:
             raise ValueError(f"input {name!r} can't set both source and from_output")
-        specs[name] = spec
+    return specs
 
-    if isinstance(algorithm_output_type, Mapping):
-        outputs = tuple(annotator.outputs)
-        if set(algorithm_output_type) != set(outputs):
-            raise ValueError(
-                f"algorithm_output_type keys {sorted(algorithm_output_type)} must "
-                f"match outputs {sorted(outputs)}"
-            )
-        output_specs = {
-            _normalize_output_spec(spec) for spec in algorithm_output_type.values()
-        }
-        if len(output_specs) != 1:
-            raise ValueError(
-                "all outputs must have the same output kind in this executor"
-            )
-        output_spec = output_specs.pop()
-    else:
-        output_spec = _normalize_output_spec(algorithm_output_type)
 
-    return specs, output_spec
+def parse_annotator_input_specs(annotator):
+    """Return ``{input name: InputSpec}`` from an annotator's ``input_specs``.
+
+    A string or an ``InputSpec`` instance applies to every name in ``inputs``
+    and ``optional_inputs``; a mapping must give one for each of those names.
+    Defaults to ``"node"``.
+    """
+    return _parse_input_specs(annotator, default="node")
+
+
+def parse_annotator_output_spec(annotator):
+    """Return the ``OutputSpec`` from an annotator's ``output_spec``.
+
+    A string (``"node"`` or ``"multinode"``) or an ``OutputSpec`` instance.
+    Defaults to ``"node"``.
+    """
+    output_spec = getattr(annotator, "output_spec", "node")
+    if isinstance(output_spec, str):
+        try:
+            return OUTPUT_SPECS[output_spec]()
+        except KeyError:
+            raise ValueError(
+                f"unknown output spec {output_spec!r}; expected one of "
+                f"{sorted(OUTPUT_SPECS)} or an OutputSpec instance"
+            ) from None
+    if not isinstance(output_spec, OutputSpec):
+        raise TypeError(
+            "an output spec must be a string or an OutputSpec instance, "
+            f"got {output_spec!r}"
+        )
+    return output_spec
 
 
 @dataclass
@@ -1819,26 +1786,11 @@ class Executor:
         output_names: Mapping[str, str] | None = None,
     ) -> RunContext:
 
-        resolved_contract = _validate_annotator_contract(annotator)
-
-        if _has_both_algorithm_contract_forms(annotator):
-            warn(
-                "annotator defines both algorithm_type and "
-                "(algorithm_input_type, algorithm_output_type); "
-                "using algorithm_type and ignoring explicit fields"
-            )
+        _validate_annotator_contract(annotator)
+        specs = parse_annotator_input_specs(annotator)
+        output = parse_annotator_output_spec(annotator)
         required_inputs = set(annotator.inputs)
         optional_inputs = set(getattr(annotator, "optional_inputs", ()))
-        if len(set(required_inputs)) != len(required_inputs):
-            raise ValueError("annotator.inputs do not match")
-
-        if len(set(optional_inputs)) != len(optional_inputs):
-            raise ValueError("annotator.optional_inputs contains duplicate names")
-
-        specs, output = parse_algorithm_type(
-            annotator, resolved_contract=resolved_contract
-        )
-        required_inputs = set(annotator.inputs)
         outputs = tuple(annotator.outputs)
         input_names = dict(input_names or {})
         output_names = dict(output_names or {})
@@ -1921,10 +1873,7 @@ class Executor:
                 annotation = self.store[store_name]
                 ### XXX TODO: change this check once accepting corpus entries as outputs
                 if not isinstance(annotation, BaseAnnotation):
-                    raise TypeError(
-                        f"output {store_name!r} is {_kind(annotation)}, "
-                        "not an annotation"
-                    )
+                    raise TypeError(f"output {store_name!r} is not an annotation")
                 if isinstance(annotation, IndexedAnnotation):
                     raise TypeError(
                         f"output annotation {store_name!r} must not be an "
@@ -1969,6 +1918,11 @@ class Executor:
         if len(unit_sources) > 1:
             raise ValueError("only one input may define the units")
         if unit_sources:
+            if isinstance(output, NodeOutput):
+                raise ValueError(
+                    "an input groups nodes into units, so output_spec must be "
+                    "'multinode', not 'node'"
+                )
             unit_groups = unit_sources[0]
             seen, result = set(), []
             for group in unit_groups:

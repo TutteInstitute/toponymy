@@ -659,11 +659,10 @@ class CentralSubtopicAnnotator:
 
     inputs = ("subtopic_names", "subtopic_vectors")
     outputs = ("subtopics",)
-    algorithm_input_type = {
+    input_specs = {
         "subtopic_names": DescendantsInput(source="topic_names"),
         "subtopic_vectors": DescendantsInput(source="topic_name_embeddings"),
     }
-    algorithm_output_type = "node"
 
     def __init__(
         self,
@@ -729,11 +728,10 @@ class SubmodularSubtopicAnnotator:
 
     inputs = ("subtopic_names", "subtopic_vectors")
     outputs = ("subtopics",)
-    algorithm_input_type = {
+    input_specs = {
         "subtopic_names": DescendantsInput(source="topic_names"),
         "subtopic_vectors": DescendantsInput(source="topic_name_embeddings"),
     }
-    algorithm_output_type = "node"
 
     def __init__(
         self,

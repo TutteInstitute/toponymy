@@ -30,7 +30,8 @@ from toponymy.annotation import (
     NodeOutput,
     NotAvailable,
     Order,
-    parse_algorithm_type,
+    parse_annotator_input_specs,
+    parse_annotator_output_spec,
     Runner,
     Store,
 )
@@ -556,7 +557,7 @@ def test_annotation_from_layered_list_raises_on_incomplete_input(valid_cluster_t
         Annotation.from_layered_list("topics", tree, incomplete_layered_values)
 
 
-def test_executor_node_node_string_algorithm_type_contract(example_executor):
+def test_executor_defaults_to_node_input_and_output_specs(example_executor):
     executor = example_executor
     store = executor.store
     tree = store.tree
@@ -564,7 +565,6 @@ def test_executor_node_node_string_algorithm_type_contract(example_executor):
     class EchoAnnotator:
         inputs = ("topic",)
         outputs = ("named_topic",)
-        algorithm_type = "node-node"
 
         def annotate(self, unit, topic):
             return {"named_topic": f"name:{topic}"}
@@ -585,9 +585,9 @@ def test_executor_explicit_node_and_descendants_input_contract(example_executor)
     class NodeAndDescendantsAnnotator:
         inputs = ("topic", "desc_topics")
         outputs = ("summary",)
-        algorithm_type = {
-            "topic": (NodeInput(), NodeOutput()),
-            "desc_topics": (DescendantsInput(source="topic", depth=1), NodeOutput()),
+        input_specs = {
+            "topic": NodeInput(),
+            "desc_topics": DescendantsInput(source="topic", depth=1),
         }
 
         def annotate(self, unit, topic, desc_topics):
@@ -645,7 +645,6 @@ def test_executor_in_place_failure_preserves_only_existing_values(valid_cluster_
         inputs = ()
         optional_inputs = ("topic",)
         outputs = ("topic",)
-        algorithm_type = "node-node"
 
         def annotate(self, unit, **kwargs):
             raise RuntimeError("boom")
@@ -666,12 +665,150 @@ def test_executor_in_place_failure_preserves_only_existing_values(valid_cluster_
     assert store["topic"].states[empty_node] is EntryState.FAILED
 
 
+class TestInputAndOutputSpecs:
+    def test_string_applies_to_every_input(self):
+        class Source:
+            inputs = ("a",)
+            optional_inputs = ("b",)
+            input_specs = "descendants"
+
+        specs = parse_annotator_input_specs(Source())
+
+        assert set(specs) == {"a", "b"}
+        assert all(isinstance(spec, DescendantsInput) for spec in specs.values())
+
+    def test_instance_applies_to_every_input(self):
+        spec = LayerInput(require_complete=True)
+
+        class Source:
+            inputs = ("a", "b")
+            input_specs = spec
+
+        assert all(s is spec for s in parse_annotator_input_specs(Source()).values())
+
+    def test_mapping(self):
+        class Source:
+            inputs = ("a",)
+            optional_inputs = ("b",)
+            input_specs = {"a": "node", "b": DescendantsInput(depth=1)}
+
+        specs = parse_annotator_input_specs(Source())
+
+        assert isinstance(specs["a"], NodeInput)
+        assert specs["b"].depth == 1
+
+    def test_mapping_reports_missing_and_unknown_names(self):
+        class Source:
+            inputs = ("a", "b")
+            input_specs = {"a": "node", "c": "node"}
+
+        with pytest.raises(ValueError, match=r"missing \['b'\], unknown \['c'\]"):
+            parse_annotator_input_specs(Source())
+
+    def test_rejects_duplicate_inputs(self):
+        class Source:
+            inputs = ("a", "a")
+
+        with pytest.raises(ValueError, match=r"inputs has duplicate names: \['a'\]"):
+            parse_annotator_input_specs(Source())
+
+    def test_rejects_a_name_in_both_inputs_and_optional_inputs(self):
+        class Source:
+            inputs = ("a",)
+            optional_inputs = ("a",)
+
+        with pytest.raises(ValueError, match="both inputs and optional_inputs"):
+            parse_annotator_input_specs(Source())
+
+    def test_rejects_unknown_input_spec_name(self):
+        class Source:
+            inputs = ("a",)
+            input_specs = "nodes"
+
+        with pytest.raises(ValueError, match="unknown input spec 'nodes'"):
+            parse_annotator_input_specs(Source())
+
+    @pytest.mark.parametrize("value", [42, NodeInput])
+    def test_rejects_values_that_are_not_input_specs(self, value):
+        class Source:
+            inputs = ("a",)
+            input_specs = value
+
+        with pytest.raises(TypeError, match="InputSpec instance"):
+            parse_annotator_input_specs(Source())
+
+    def test_input_cannot_set_source_and_from_output(self):
+        class Source:
+            inputs = ("a",)
+            input_specs = DescendantsInput(source="x", from_output="y")
+
+        with pytest.raises(ValueError, match="both source and from_output"):
+            parse_annotator_input_specs(Source())
+
+    def test_output_spec_defaults_to_node(self):
+        class Source:
+            outputs = ("x",)
+
+        assert isinstance(parse_annotator_output_spec(Source()), NodeOutput)
+
+    def test_output_spec_by_name_or_instance(self):
+        class ByName:
+            output_spec = "multinode"
+
+        instance = MultiNodeOutput()
+
+        class ByInstance:
+            output_spec = instance
+
+        assert isinstance(parse_annotator_output_spec(ByName()), MultiNodeOutput)
+        assert parse_annotator_output_spec(ByInstance()) is instance
+
+    @pytest.mark.parametrize("value", [42, NodeOutput])
+    def test_rejects_values_that_are_not_output_specs(self, value):
+        class Source:
+            output_spec = value
+
+        with pytest.raises(TypeError, match="OutputSpec instance"):
+            parse_annotator_output_spec(Source())
+
+    @pytest.mark.parametrize(
+        "field", ["algorithm_type", "algorithm_input_type", "algorithm_output_type"]
+    )
+    def test_rejects_replaced_contract_fields(self, topic_store, field):
+        Stale = type(
+            "Stale",
+            (),
+            {
+                "inputs": ("topic",),
+                "outputs": ("x",),
+                field: "node-node",
+                "annotate": lambda self, unit, topic: {"x": 1},
+            },
+        )
+
+        with pytest.raises(TypeError, match="replaced by input_specs and output_spec"):
+            Executor(topic_store).run(Stale())
+
+    def test_executor_rejects_grouping_input_with_node_output(self, topic_store):
+        class GroupsButWritesNodes:
+            inputs = ("topic",)
+            outputs = ("layer_size",)
+            input_specs = LayerInput()
+
+            def annotate(self, unit, topic):
+                return {"layer_size": len(topic)}
+
+        with pytest.raises(ValueError, match="output_spec must be 'multinode'"):
+            Executor(topic_store).run(GroupsButWritesNodes())
+
+
 class LayerSizeAnnotator:
     """Annotates a whole layer at a time with the number of nodes in it."""
 
     inputs = ("topic",)
     outputs = ("layer_size",)
-    algorithm_type = {"topic": (MultiNodeInput(groups="by_layer"), "multinode")}
+    input_specs = MultiNodeInput(groups="by_layer")
+    output_spec = "multinode"
 
     def __init__(self, failing_layer=None):
         self.failing_layer = failing_layer
@@ -692,7 +829,6 @@ class LayerSizeAnnotator:
 
 def test_executor_multinode_annotator_runs_once_per_group(topic_store):
     annotator = LayerSizeAnnotator()
-
     failures = Executor(topic_store).run(annotator)
 
     tree = topic_store.tree
@@ -756,7 +892,8 @@ def test_executor_multinode_needs_an_input_that_defines_the_groups(topic_store):
     class NoGroups:
         inputs = ("topic",)
         outputs = ("layer_size",)
-        algorithm_type = {"topic": (MultiNodeInput(), "multinode")}
+        input_specs = MultiNodeInput()
+        output_spec = "multinode"
 
         def annotate(self, unit, topic):
             return {"layer_size": {}}
@@ -770,7 +907,8 @@ class LayerInputSizeAnnotator:
 
     inputs = ("topic",)
     outputs = ("layer_size",)
-    algorithm_type = {"topic": (LayerInput(), "multinode")}
+    input_specs = LayerInput()
+    output_spec = "multinode"
 
     def __init__(self):
         self.units = []
@@ -843,122 +981,17 @@ def test_executor_multinode_in_place_keeps_the_value_of_a_node_left_out(
     assert topic_store["topic"][NodeId(0, 3)] == "T0-3"
 
 
-def test_parse_algorithm_type_shorthand_returns_output_instance():
-    class EmptyInputsAnnotator:
-        inputs = ()
-        outputs = ("topic",)
-        algorithm_type = "node-node"
-
-        def annotate(self, unit, **kwargs):
-            return {"topic": "x"}
-
-    specs, output = parse_algorithm_type(EmptyInputsAnnotator())
-    assert specs == {}
-    assert isinstance(output, NodeOutput)
-
-
-def test_executor_explicit_contract_with_node_output_type(example_executor):
-    executor = example_executor
-    store = executor.store
-
-    class ExplicitAnnotator:
+def test_executor_rejects_unknown_output_spec(example_executor):
+    class BadOutputSpec:
         inputs = ("topic",)
         outputs = ("named_topic",)
-        algorithm_input_type = {"topic": "node"}
-        algorithm_output_type = "node"
-
-        def annotate(self, unit, topic):
-            return {"named_topic": f"name:{topic}"}
-
-    failures = executor.run(ExplicitAnnotator())
-
-    assert failures == {}
-    assert "named_topic" in store
-    assert store["named_topic"][NodeId(0, 0)] == "name:T0-0"
-
-
-def test_executor_explicit_contract_with_node_output_dict(example_executor):
-    executor = example_executor
-    store = executor.store
-
-    class ExplicitAnnotator:
-        inputs = ("topic",)
-        outputs = ("named_topic",)
-        algorithm_input_type = {"topic": "node"}
-        algorithm_output_type = {"named_topic": "node"}
-
-        def annotate(self, unit, topic):
-            return {"named_topic": f"name:{topic}"}
-
-    failures = executor.run(ExplicitAnnotator())
-
-    assert failures == {}
-    assert store["named_topic"][NodeId(1, 2)] == "name:T1-2"
-
-
-def test_executor_explicit_contract_requires_output_types(valid_cluster_tree):
-    tree = AnnotationTree(valid_cluster_tree)
-    store = Store(tree, [])
-    executor = Executor(store)
-
-    class MissingOutputTypeAnnotator:
-        inputs = ("topic",)
-        outputs = ("named_topic",)
-        algorithm_input_type = {"topic": "node"}
-
-        def annotate(self, unit, **kwargs):
-            return {"topic": "x"}
-
-    with pytest.raises(
-        TypeError,
-        match="explicit algorithm contract requires both algorithm_input_type and algorithm_output_type",
-    ):
-        executor.run(MissingOutputTypeAnnotator())
-
-
-def test_executor_explicit_contract_rejects_unknown_output_spec(example_executor):
-    executor = example_executor
-    store = example_executor.store
-
-    class BadOutputSpecAnnotator:
-        inputs = ("topic",)
-        outputs = ("named_topic",)
-        algorithm_input_type = {"topic": "node"}
-        algorithm_output_type = "unknown_output_spec"
+        output_spec = "unknown_output_spec"
 
         def annotate(self, unit, topic):
             return {"named_topic": f"name:{topic}"}
 
     with pytest.raises(ValueError, match="unknown output spec"):
-        executor.run(BadOutputSpecAnnotator())
-
-
-def test_parse_algorithm_type_prefers_algorithm_type_when_both_present(
-    example_executor,
-):
-    executor = example_executor
-    store = example_executor.store
-
-    class BothContractsAnnotator:
-        inputs = ("topic",)
-        outputs = ("named_topic",)
-        algorithm_type = "node-node"
-        algorithm_input_type = {"wrong_name": "node"}
-        algorithm_output_type = "node"
-
-        def annotate(self, unit, topic):
-            return {"named_topic": f"name:{topic}"}
-
-    specs, output = parse_algorithm_type(BothContractsAnnotator())
-    assert set(specs) == {"topic"}
-    assert isinstance(output, NodeOutput)
-    with pytest.warns(
-        UserWarning,
-        match="defines both algorithm_type and \\(algorithm_input_type, algorithm_output_type\\)",
-    ) as w:
-        failures = executor.run(BothContractsAnnotator())
-    assert failures == {}
-    assert len(w) == 1
+        example_executor.run(BadOutputSpec())
 
 
 @pytest.fixture
@@ -1106,7 +1139,6 @@ def test_store_from_clusterer_runs_under_executor(two_layer_clusterer):
     class CountAnnotator:
         inputs = ("cluster_object_indices",)
         outputs = ("n_objects",)
-        algorithm_type = "node-node"
 
         def annotate(self, unit, cluster_object_indices):
             return {"n_objects": len(cluster_object_indices)}
@@ -1408,10 +1440,8 @@ class _PairAnnotator:
 
     inputs = ("a", "b")
     outputs = ("out",)
-    algorithm_type = {
-        "a": (MultiNodeInput(groups="by_layer"), "multinode"),
-        "b": ("multinode", "multinode"),
-    }
+    input_specs = {"a": MultiNodeInput(groups="by_layer"), "b": "multinode"}
+    output_spec = "multinode"
 
     def by_layer(self, values):
         layers = defaultdict(list)
@@ -1436,7 +1466,8 @@ def test_multinode_input_reads_over_another_inputs_groups(annotation):
 class _UngroupedAnnotator:
     inputs = ("topics",)
     outputs = ("out",)
-    algorithm_type = "multinode-node"
+    input_specs = "multinode"
+    output_spec = "node"
 
     def annotate(self, unit, *, topics):
         return {"out": topics}
@@ -1988,7 +2019,6 @@ class TestExecutorWithIndexedAnnotation:
         class CountMembers:
             inputs = ("members",)
             outputs = ("member_count",)
-            algorithm_type = "node-node"
 
             def annotate(self, unit, members):
                 return {"member_count": len(members)}
@@ -2008,7 +2038,6 @@ class TestExecutorWithIndexedAnnotation:
         class WriteIndexedOutput:
             inputs = ()
             outputs = ("selected",)
-            algorithm_type = "node-node"
 
             def annotate(self, unit, **kwargs):
                 return {"selected": "value"}
@@ -2022,7 +2051,6 @@ class TestExecutorWithIndexedAnnotation:
         class TwoOutputs:
             inputs = ()
             outputs = ("created_first", "tree")
-            algorithm_type = "node-node"
 
             def annotate(self, unit, **kwargs):
                 return {
@@ -2040,7 +2068,6 @@ class TestExecutorWithCorpusEntries:
     class Shout:
         inputs = ("topic",)
         outputs = ("loud",)
-        algorithm_type = "node-node"
 
         def annotate(self, unit, topic):
             return {"loud": topic.upper()}
@@ -2048,7 +2075,6 @@ class TestExecutorWithCorpusEntries:
     class WritesCorpusName:
         inputs = ()
         outputs = ("vocab",)
-        algorithm_type = "node-node"
 
         def annotate(self, unit):
             return {"vocab": 1}
@@ -2056,7 +2082,6 @@ class TestExecutorWithCorpusEntries:
     class ReadsCorpusName:
         inputs = ("vocab",)
         outputs = ("loud",)
-        algorithm_type = "node-node"
 
         def annotate(self, unit, vocab):
             return {"loud": 1}
@@ -2065,7 +2090,6 @@ class TestExecutorWithCorpusEntries:
         inputs = ("topic",)
         optional_inputs = ("vocab",)
         outputs = ("loud",)
-        algorithm_type = "node-node"
 
         def annotate(self, unit, topic, vocab=None):
             return {"loud": topic}
