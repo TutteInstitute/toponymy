@@ -969,7 +969,7 @@ class CorpusEntry(Generic[T]):
 
     @property
     def value(self) -> T:
-        """The value; raises NotComputedError unless the entry is COMPUTED."""
+        """The value; raises KeyError unless the entry is COMPUTED."""
         if self._state is not EntryState.COMPUTED:
             raise KeyError(f"corpus entry {self.name!r} is {self._state.value}")
         return self._value
@@ -994,10 +994,6 @@ class CorpusEntry(Generic[T]):
 
     def __repr__(self) -> str:
         return f"CorpusEntry(name={self.name!r}, state={self._state.value})"
-
-
-def _kind(entry: Any) -> str:
-    return "an annotation" if isinstance(entry, BaseAnnotation) else "a corpus entry"
 
 
 class Store(Mapping[str, Any]):
@@ -1159,8 +1155,7 @@ class Store(Mapping[str, Any]):
             return entries[name]
         except KeyError:
             raise AttributeError(
-                f"{type(self).__name__} has no entry or attribute "
-                f"or attribute {name!r}"
+                f"{type(self).__name__} has no entry " f"or attribute {name!r}"
             ) from None
 
     def _check_addable(
