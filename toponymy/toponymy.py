@@ -1,4 +1,5 @@
 import copy
+import warnings
 from types import SimpleNamespace
 from typing import List, Any, Optional, Type, Dict, Tuple
 
@@ -86,10 +87,24 @@ _KEYPHRASE_METHODS = (
 )
 
 
+def _layer_settings(layer):
+    """The annotator settings held by a layer; fit reads the layer objects only here."""
+    return SimpleNamespace(
+        n_exemplars=layer.n_exemplars,
+        exemplars_diversify_alpha=layer.exemplars_diversify_alpha,
+        object_to_text_function=layer.object_to_text_function,
+        n_keyphrases=layer.n_keyphrases,
+        keyphrase_diversify_alpha=layer.keyphrase_diversify_alpha,
+        n_subtopics=layer.n_subtopics,
+        subtopic_diversify_alpha=layer.subtopic_diversify_alpha,
+    )
+
+
 def _keyphrase_annotator(method, fitted_keyphrases, embedding_model, layer):
     """The annotator for a keyphrase method, with the layer's keyphrase settings."""
-    n_keyphrases = layer.n_keyphrases
-    alpha = layer.keyphrase_diversify_alpha
+    settings = _layer_settings(layer)
+    n_keyphrases = settings.n_keyphrases
+    alpha = settings.keyphrase_diversify_alpha
     if method == "information_weighted":
         return InformationWeightedKeyphraseAnnotator(
             fitted_keyphrases,
@@ -183,6 +198,9 @@ class Toponymy:
         ``exemplars`` and ``exemplar_original_indices``. An annotator with ``kind = "exemplar"`` and an unset
         ``null_topic`` gets the mean of the embedding vectors. If None, the exemplars are made with the exemplar_method given to fit, using the
         settings of the cluster layers.
+        They may also include one that outputs ``keyphrases``. Then fit builds no keyphrase corpus of its own
+        (``object_x_keyphrase_matrix_``, ``keyphrase_list_`` and ``keyphrase_vectors_`` are not set), so that
+        annotator must bring its own, and ``keyphrase_method`` cannot be given.
     disambiguate: bool, optional
         Whether to rename topics whose names clash with others in the same layer. If True (the default),
         the topic namer writes ``draft_topic_names`` and the disambiguator turns them into ``topic_names``;
@@ -307,6 +325,23 @@ class Toponymy:
             layer.show_progress_bar = self.show_progress_bars
             layer.verbose = self.verbose
 
+    def _warn_about_custom_layers(self) -> None:
+        custom = sorted(
+            {
+                type(layer).__name__
+                for layer in self.cluster_layers_
+                if not has_stock_exemplars(layer) or not has_stock_keyphrases(layer)
+            }
+        )
+        if custom:
+            warnings.warn(
+                f"Layer classes that override make_exemplar_texts or make_keyphrases "
+                f"({', '.join(custom)}) are deprecated and will be ignored in a future "
+                "release. Pass annotators to Toponymy instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+
     def _compute_topic_sizes(self) -> List[List[int]]:
         """
         Compute the size of each cluster in each layer.
@@ -337,6 +372,13 @@ class Toponymy:
             raise ValueError(
                 "annotators cannot be used with layer classes that override make_exemplar_texts"
             )
+        if self._annotators_make("keyphrases") and not all(
+            has_stock_keyphrases(layer) for layer in self.cluster_layers_
+        ):
+            raise ValueError(
+                "annotators that output keyphrases cannot be used with layer classes "
+                "that override make_keyphrases"
+            )
         null_topic = np.mean(embedding_vectors, axis=0)
         return [(_with_null_topic(a, null_topic), None) for a in self.annotators]
 
@@ -356,11 +398,12 @@ class Toponymy:
             if not has_stock_exemplars(layer):
                 layer.make_exemplar_texts(objects, embedding_vectors, method=method)
                 continue
+            settings = _layer_settings(layer)
             annotator = exemplar_annotator(
                 method,
-                layer.n_exemplars,
-                layer.object_to_text_function,
-                layer.exemplars_diversify_alpha,
+                settings.n_exemplars,
+                settings.object_to_text_function,
+                settings.exemplars_diversify_alpha,
                 null_topic,
             )
             runs.append((annotator, self.store_.tree.layer(i)))
@@ -401,15 +444,16 @@ class Toponymy:
         null_topic = np.mean(list(embeddings.values()), axis=0)
         runs = []
         for i, layer in enumerate(layers[1:], 1):
+            settings = _layer_settings(layer)
             if subtopic_method == "central":
                 annotator = CentralSubtopicAnnotator(
-                    n_subtopics=layer.n_subtopics,
-                    diversify_alpha=layer.subtopic_diversify_alpha,
+                    n_subtopics=settings.n_subtopics,
+                    diversify_alpha=settings.subtopic_diversify_alpha,
                     null_topic=null_topic,
                 )
             else:
                 annotator = SubmodularSubtopicAnnotator(
-                    n_subtopics=layer.n_subtopics,
+                    n_subtopics=settings.n_subtopics,
                     null_topic=null_topic,
                     submodular_function=subtopic_method,
                 )
@@ -417,127 +461,16 @@ class Toponymy:
         _run_annotators(executor, runs)
         copy_subtopics_to_layers(self.store_, layers)
 
-    def fit(
-        self,
-        objects: List[Any],
-        embedding_vectors: np.ndarray,
-        clusterable_vectors: np.ndarray,
-        exemplar_method: Optional[str] = None,
-        keyphrase_method: str = "information_weighted",
-        subtopic_method: str = "central",
-        **clusterer_kwd_args,
+    def _annotators_make(self, name):
+        """Whether the annotators given to the constructor output the named annotation."""
+        return self.annotators is not None and any(
+            name in annotator.outputs for annotator in self.annotators
+        )
+
+    def _annotate_keyphrases(
+        self, executor, objects, non_text_objects, keyphrase_method
     ):
-        """
-        Vectorizes using the classes embedding_model and constructs a low dimension data map with UMAP if object_vectors and object_map aren't spec.
-
-        Parameters:
-        -----------
-        objects: Object
-            The objects over which to perform topic modeling.  These are often text documents or images.
-        embedding_vectors: np.array
-            An numpy array of shape=(number_of_objects, embedding_dimension) created with the same embedding_model specified in the constructor.
-        clusterable_vectors: np.array
-            A numpy array of shape=(number_of_objects, clustering_dimension).  It is recommended that the clustering_dimension should be low enough
-            for density based clustering to be efficient (2-25).
-        exemplar_method: str, Optional
-            The method to use for generating exemplars. Default is "central". Other options are "facility_location", "saturated_coverage", and "random".
-            Cannot be combined with the annotators given to the constructor.
-        keyphrase_method: str, Optional
-            The method to use for generating keyphrases. Default is "information_weighted". Other options are "saturated_coverage", "facility_location", "graph_cut", "central" and "bm25".
-        subtopic_method: str, Optional
-            The method to use for choosing the subtopics of the topics above layer 0. Default is "central". Other options are "facility_location" and "saturated_coverage".
-
-        Returns:
-        --------
-        self: object
-            Returns the instance of the class.
-        """
-        self.clusterable_vectors_ = clusterable_vectors
-        self.embedding_vectors_ = embedding_vectors
-
-        if self.annotators is not None and exemplar_method is not None:
-            raise ValueError("exemplar_method cannot be combined with annotators")
-        if subtopic_method not in _SUBTOPIC_METHODS:
-            raise ValueError(
-                f"Unknown subtopic_method {subtopic_method!r}; use one of {_SUBTOPIC_METHODS}"
-            )
-
-        # Build our layers and cluster tree
-        if hasattr(self.clusterer, "cluster_layers_") and hasattr(
-            self.clusterer, "cluster_tree_"
-        ):
-            # If the clusterer has already been fit, we can skip this step
-            prefit_layer = self.clusterer.cluster_layers_[0]
-            requested_class = getattr(self.layer_class, "func", self.layer_class)
-            if isinstance(requested_class, type) and not isinstance(
-                prefit_layer, requested_class
-            ):
-                raise ValueError(
-                    f"Prefit {type(prefit_layer).__name__} layers are incompatible with "
-                    f"layer_class={requested_class.__name__}. Pass a matching "
-                    "layer_class or a clusterer that has not been fit."
-                )
-            self.cluster_layers_ = self.clusterer.cluster_layers_
-            self.cluster_tree_ = self.clusterer.cluster_tree_
-            if self.prompt_template not in (PROMPT_TEMPLATES, SUMMARY_PROMPT_TEMPLATES):
-                for layer in self.cluster_layers_:
-                    layer.prompt_template = self.prompt_template
-        else:
-            clusterer_kwd_args = {
-                "verbose": self.verbose,
-                "show_progress_bar": self.show_progress_bars,
-                "exemplar_delimiters": self.exemplar_delimiters,
-                "prompt_template": self.prompt_template,
-                **clusterer_kwd_args,
-            }
-            self.cluster_layers_, self.cluster_tree_ = self.clusterer.fit_predict(
-                clusterable_vectors,
-                embedding_vectors,
-                self.layer_class,
-                **clusterer_kwd_args,
-            )
-
-        self._sync_layer_runtime_config()
-
-        self.store_ = Store.from_clusterer(self, objects, embedding_vectors)
-        executor = Executor(self.store_)
-
-        # Initialize other data structures
-        self.topic_names_: List[List[str]] = [[]] * len(self.cluster_layers_)
-        self.topic_name_vectors_: List[np.ndarray] = [np.array([])] * len(
-            self.cluster_layers_
-        )
-        summarize = isinstance(self.cluster_layers_[0], ClusterLayerSummaryText)
-        if summarize:
-            self.topic_summaries_: List[List[str]] = [[]] * len(self.cluster_layers_)
-            self.topic_explanations_: List[List[str]] = [[]] * len(self.cluster_layers_)
-
-        detail_levels = np.linspace(
-            self.lowest_detail_level,
-            self.highest_detail_level,
-            len(self.cluster_layers_),
-        )
-
-        non_text_objects = self._object_to_text_function() is not None
-        if self.annotators is not None:
-            runs = self._annotator_runs(embedding_vectors)
-        else:
-            runs = self._exemplar_runs(
-                objects, embedding_vectors, exemplar_method, non_text_objects
-            )
-        _run_annotators(executor, runs)
-        copy_exemplars_to_layers(self.store_, self.cluster_layers_)
-        copy_layers_to_store(
-            self.store_, self.cluster_layers_, "exemplars", "exemplars"
-        )
-        copy_layers_to_store(
-            self.store_,
-            self.cluster_layers_,
-            "exemplar_original_indices",
-            "exemplar_indices",
-        )
-
-        # Build keyphrase matrix
+        """Builds the keyphrase corpus, then makes each layer's keyphrases from it."""
         if non_text_objects:
             # Non-text objects: use exemplars to build keyphrase matrix
             exemplars = self.cluster_layers_[0].exemplars
@@ -588,6 +521,141 @@ class Toponymy:
         copy_layers_to_store(
             self.store_, self.cluster_layers_, "keyphrases", "keyphrases"
         )
+
+    def fit(
+        self,
+        objects: List[Any],
+        embedding_vectors: np.ndarray,
+        clusterable_vectors: np.ndarray,
+        exemplar_method: Optional[str] = None,
+        keyphrase_method: Optional[str] = None,
+        subtopic_method: str = "central",
+        **clusterer_kwd_args,
+    ):
+        """
+        Vectorizes using the classes embedding_model and constructs a low dimension data map with UMAP if object_vectors and object_map aren't spec.
+
+        Parameters:
+        -----------
+        objects: Object
+            The objects over which to perform topic modeling.  These are often text documents or images.
+        embedding_vectors: np.array
+            An numpy array of shape=(number_of_objects, embedding_dimension) created with the same embedding_model specified in the constructor.
+        clusterable_vectors: np.array
+            A numpy array of shape=(number_of_objects, clustering_dimension).  It is recommended that the clustering_dimension should be low enough
+            for density based clustering to be efficient (2-25).
+        exemplar_method: str, Optional
+            The method to use for generating exemplars. Default is "central". Other options are "facility_location", "saturated_coverage", and "random".
+            Cannot be combined with the annotators given to the constructor.
+        keyphrase_method: str, Optional
+            The method to use for generating keyphrases. Default is "information_weighted". Other options are "saturated_coverage", "facility_location", "graph_cut", "central" and "bm25".
+            Cannot be combined with annotators given to the constructor that output ``keyphrases``.
+        subtopic_method: str, Optional
+            The method to use for choosing the subtopics of the topics above layer 0. Default is "central". Other options are "facility_location" and "saturated_coverage".
+
+        Returns:
+        --------
+        self: object
+            Returns the instance of the class.
+        """
+        self.clusterable_vectors_ = clusterable_vectors
+        self.embedding_vectors_ = embedding_vectors
+
+        if self.annotators is not None and exemplar_method is not None:
+            raise ValueError("exemplar_method cannot be combined with annotators")
+        if subtopic_method not in _SUBTOPIC_METHODS:
+            raise ValueError(
+                f"Unknown subtopic_method {subtopic_method!r}; use one of {_SUBTOPIC_METHODS}"
+            )
+        if self._annotators_make("keyphrases") and keyphrase_method is not None:
+            raise ValueError(
+                "keyphrase_method cannot be combined with annotators that output keyphrases"
+            )
+        keyphrase_method = keyphrase_method or "information_weighted"
+
+        # Build our layers and cluster tree
+        if hasattr(self.clusterer, "cluster_layers_") and hasattr(
+            self.clusterer, "cluster_tree_"
+        ):
+            # If the clusterer has already been fit, we can skip this step
+            prefit_layer = self.clusterer.cluster_layers_[0]
+            requested_class = getattr(self.layer_class, "func", self.layer_class)
+            if isinstance(requested_class, type) and not isinstance(
+                prefit_layer, requested_class
+            ):
+                raise ValueError(
+                    f"Prefit {type(prefit_layer).__name__} layers are incompatible with "
+                    f"layer_class={requested_class.__name__}. Pass a matching "
+                    "layer_class or a clusterer that has not been fit."
+                )
+            self.cluster_layers_ = self.clusterer.cluster_layers_
+            self.cluster_tree_ = self.clusterer.cluster_tree_
+            if self.prompt_template not in (PROMPT_TEMPLATES, SUMMARY_PROMPT_TEMPLATES):
+                for layer in self.cluster_layers_:
+                    layer.prompt_template = self.prompt_template
+        else:
+            clusterer_kwd_args = {
+                "verbose": self.verbose,
+                "show_progress_bar": self.show_progress_bars,
+                "exemplar_delimiters": self.exemplar_delimiters,
+                "prompt_template": self.prompt_template,
+                **clusterer_kwd_args,
+            }
+            self.cluster_layers_, self.cluster_tree_ = self.clusterer.fit_predict(
+                clusterable_vectors,
+                embedding_vectors,
+                self.layer_class,
+                **clusterer_kwd_args,
+            )
+
+        self._sync_layer_runtime_config()
+        self._warn_about_custom_layers()
+
+        self.store_ = AnnotationStore.from_clusterer(self, objects, embedding_vectors)
+        executor = Executor(self.store_)
+
+        # Initialize other data structures
+        self.topic_names_: List[List[str]] = [[]] * len(self.cluster_layers_)
+        self.topic_name_vectors_: List[np.ndarray] = [np.array([])] * len(
+            self.cluster_layers_
+        )
+        summarize = isinstance(self.cluster_layers_[0], ClusterLayerSummaryText)
+        if summarize:
+            self.topic_summaries_: List[List[str]] = [[]] * len(self.cluster_layers_)
+            self.topic_explanations_: List[List[str]] = [[]] * len(self.cluster_layers_)
+
+        detail_levels = np.linspace(
+            self.lowest_detail_level,
+            self.highest_detail_level,
+            len(self.cluster_layers_),
+        )
+
+        non_text_objects = self._object_to_text_function() is not None
+        if self.annotators is not None:
+            runs = self._annotator_runs(embedding_vectors)
+        else:
+            runs = self._exemplar_runs(
+                objects, embedding_vectors, exemplar_method, non_text_objects
+            )
+        _run_annotators(executor, runs)
+        copy_exemplars_to_layers(self.store_, self.cluster_layers_)
+        copy_layers_to_store(
+            self.store_, self.cluster_layers_, "exemplars", "exemplars"
+        )
+        copy_layers_to_store(
+            self.store_,
+            self.cluster_layers_,
+            "exemplar_original_indices",
+            "exemplar_indices",
+        )
+
+        if self._annotators_make("keyphrases"):
+            # The given annotators made the keyphrases and brought their own corpus
+            copy_keyphrases_to_layers(self.store_, self.cluster_layers_)
+        else:
+            self._annotate_keyphrases(
+                executor, objects, non_text_objects, keyphrase_method
+            )
 
         template = TopicNamerTemplate(
             object_description=self.object_description,
@@ -656,7 +724,7 @@ class Toponymy:
         object_vectors: np.ndarray,
         clusterable_vectors: np.ndarray,
         exemplar_method: Optional[str] = None,
-        keyphrase_method: str = "information_weighted",
+        keyphrase_method: Optional[str] = None,
         subtopic_method: str = "facility_location",
     ) -> List[np.ndarray]:
         """
