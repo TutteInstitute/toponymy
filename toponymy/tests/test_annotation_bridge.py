@@ -2,15 +2,22 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import scipy.sparse
 
 from toponymy._annotation_bridge import copy_layers_to_store
 from toponymy.annotation import Annotation, AnnotationStore, AnnotationTree
 from toponymy.cluster_layer import ClusterLayerSummaryText, ClusterLayerText
 from toponymy.clustering import build_cluster_tree, centroids_from_labels
 from toponymy.exemplar_texts import DiverseExemplarAnnotator, diverse_exemplars
-from toponymy.keyphrases import KeyphraseBuilder
+from toponymy.keyphrases import (
+    BM25KeyphraseAnnotator,
+    CentralKeyphraseAnnotator,
+    InformationWeightedKeyphraseAnnotator,
+    KeyphraseBuilder,
+    SubmodularKeyphraseAnnotator,
+)
 from toponymy.tests.helpers.dummy_wrappers import CountingNamer, SummaryCountingNamer
-from toponymy.toponymy import Toponymy, _with_null_topic
+from toponymy.toponymy import Toponymy, _keyphrase_annotator, _with_null_topic
 
 
 @pytest.fixture(scope="module")
@@ -137,9 +144,13 @@ def test_fit_leaves_custom_layer_classes_alone(
     layer = fitted_clusterer.cluster_layers_[-1]
     layer.__class__ = CustomLayer
     try:
-        model = make_model().fit(
-            all_sentences, object_vectors, clusterable_vectors, exemplar_method="random"
-        )
+        with pytest.warns(DeprecationWarning, match="CustomLayer"):
+            model = make_model().fit(
+                all_sentences,
+                object_vectors,
+                clusterable_vectors,
+                exemplar_method="random",
+            )
     finally:
         layer.__class__ = ClusterLayerText
 
@@ -151,43 +162,93 @@ def test_fit_leaves_custom_layer_classes_alone(
     ] == layer.exemplar_indices
 
 
+# One fit per annotator class; the keyphrases of each method are checked against the
+# legacy functions in test_keyphrase_annotators.py. Fits are slow on CI, so they are few.
+@pytest.mark.parametrize(
+    "method", ["information_weighted", "central", "bm25", "facility_location"]
+)
 def test_fit_keyphrases_match_the_layer_method(
-    make_model, all_sentences, object_vectors, clusterable_vectors
+    make_model, monkeypatch, all_sentences, object_vectors, clusterable_vectors, method
 ):
-    model = make_model().fit(all_sentences, object_vectors, clusterable_vectors)
+    legacy = ClusterLayerText.make_keyphrases
+    calls = []
 
-    for layer in model.cluster_layers_:
+    def counting(self, *args, **kwargs):
+        calls.append(self)
+        return legacy(self, *args, **kwargs)
+
+    monkeypatch.setattr(ClusterLayerText, "make_keyphrases", counting)
+    model = make_model().fit(
+        all_sentences, object_vectors, clusterable_vectors, keyphrase_method=method
+    )
+    monkeypatch.setattr(ClusterLayerText, "make_keyphrases", legacy)
+
+    assert calls == []
+    for layer_id, layer in enumerate(model.cluster_layers_):
         fitted = layer.keyphrases
-        expected = ClusterLayerText.make_keyphrases(
+        expected = legacy(
             layer,
             model.keyphrase_list_,
             model.object_x_keyphrase_matrix_,
             model.keyphrase_vectors_.copy(),
             model.embedding_model,
+            method=method,
         )
-        assert fitted == expected
-
-
-def test_fit_annotates_information_weighted_keyphrases(
-    make_model, all_sentences, object_vectors, clusterable_vectors
-):
-    model = make_model().fit(all_sentences, object_vectors, clusterable_vectors)
-
-    for layer_id, layer in enumerate(model.cluster_layers_):
+        assert fitted == [list(map(str, phrases)) for phrases in expected]
         nodes = model.store_.tree.layer(layer_id)
-        assert [model.store_.keyphrases[node] for node in nodes] == layer.keyphrases
+        assert [model.store_.keyphrases[node] for node in nodes] == fitted
 
 
-def test_fit_copies_other_keyphrase_methods_into_the_store(
-    make_model, all_sentences, object_vectors, clusterable_vectors
+@pytest.mark.parametrize(
+    "method, annotator_class, settings",
+    [
+        (
+            "information_weighted",
+            InformationWeightedKeyphraseAnnotator,
+            {"max_alpha": 0.7},
+        ),
+        ("central", CentralKeyphraseAnnotator, {"diversify_alpha": 0.7}),
+        ("bm25", BM25KeyphraseAnnotator, {"diversify_alpha": 0.7}),
+        ("saturated_coverage", SubmodularKeyphraseAnnotator, {}),
+        ("facility_location", SubmodularKeyphraseAnnotator, {}),
+        ("graph_cut", SubmodularKeyphraseAnnotator, {}),
+    ],
+)
+def test_keyphrase_annotator_for_each_method_uses_the_layer_settings(
+    method, annotator_class, settings
 ):
-    model = make_model().fit(
-        all_sentences, object_vectors, clusterable_vectors, keyphrase_method="central"
+    fitted = SimpleNamespace(
+        object_x_keyphrase_matrix_=scipy.sparse.csr_matrix((3, 2)),
+        keyphrase_list_=["a", "b"],
+        keyphrase_vectors_=np.zeros((2, 2)),
+    )
+    layer = ClusterLayerText(
+        np.zeros(3, dtype=int),
+        np.zeros((1, 2)),
+        0,
+        n_keyphrases=5,
+        keyphrase_diversify_alpha=0.7,
     )
 
-    for layer_id, layer in enumerate(model.cluster_layers_):
-        nodes = model.store_.tree.layer(layer_id)
-        assert [model.store_.keyphrases[node] for node in nodes] == layer.keyphrases
+    annotator = _keyphrase_annotator(method, fitted, None, layer)
+
+    assert type(annotator) is annotator_class
+    assert annotator.n_keyphrases == 5
+    assert {name: getattr(annotator, name) for name in settings} == settings
+    if annotator_class is SubmodularKeyphraseAnnotator:
+        assert annotator.submodular_function == method
+
+
+def test_fit_rejects_an_unknown_keyphrase_method(
+    make_model, all_sentences, object_vectors, clusterable_vectors
+):
+    with pytest.raises(ValueError, match="Unknown keyphrase generation method"):
+        make_model().fit(
+            all_sentences,
+            object_vectors,
+            clusterable_vectors,
+            keyphrase_method="nonsense",
+        )
 
 
 def test_fit_leaves_custom_keyphrase_layers_alone(
@@ -201,13 +262,35 @@ def test_fit_leaves_custom_keyphrase_layers_alone(
     layer = fitted_clusterer.cluster_layers_[-1]
     layer.__class__ = CustomLayer
     try:
-        model = make_model().fit(all_sentences, object_vectors, clusterable_vectors)
+        with pytest.warns(DeprecationWarning, match="CustomLayer"):
+            model = make_model().fit(all_sentences, object_vectors, clusterable_vectors)
     finally:
         layer.__class__ = ClusterLayerText
 
     assert layer.custom_keyphrases
     nodes = model.store_.tree.layer(len(model.cluster_layers_) - 1)
     assert [model.store_.keyphrases[node] for node in nodes] == layer.keyphrases
+
+
+def test_fit_rejects_keyphrase_method_with_keyphrase_annotators(
+    make_model, embedder, all_sentences, object_vectors, clusterable_vectors
+):
+    builder = KeyphraseBuilder(n_jobs=1, embedder=embedder)
+    builder.fit_transform(all_sentences)
+    model = make_model(
+        annotators=[
+            DiverseExemplarAnnotator(),
+            CentralKeyphraseAnnotator(builder, embedder),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="keyphrase_method cannot be combined"):
+        model.fit(
+            all_sentences,
+            object_vectors,
+            clusterable_vectors,
+            keyphrase_method="central",
+        )
 
 
 @pytest.mark.parametrize(
@@ -236,7 +319,7 @@ def test_fit_subtopics_match_the_layer_method(
             name_vectors,
             method=method,
         )
-        assert fitted == expected
+        assert fitted == [list(map(str, phrases)) for phrases in expected]
         nodes = model.store_.tree.layer(layer_id)
         assert [model.store_.subtopics[node] for node in nodes] == expected
 
@@ -330,6 +413,17 @@ def test_fit_with_the_summary_layer_names_and_summarizes_every_topic(
         names = model.topic_names_[layer_id]
         summaries = model.topic_summaries_[layer_id]
         explanations = model.topic_explanations_[layer_id]
+        labels = layer.cluster_labels
+        assert names == layer.topic_names
+        assert summaries == layer.topic_summaries
+        assert explanations == layer.topic_explanations
+        assert (
+            model.topic_name_vectors_[layer_id].tolist()
+            == layer.make_topic_name_vector().tolist()
+        )
+        assert model.topic_sizes_[layer_id] == [
+            int(np.sum(labels == cluster)) for cluster in range(labels.max() + 1)
+        ]
         assert (
             len(names) == len(summaries) == len(explanations) == len(layer.topic_names)
         )
@@ -402,12 +496,17 @@ def test_fit_rejects_an_unknown_subtopic_method(
 
 
 def test_fit_runs_the_given_annotators(
-    make_model, all_sentences, object_vectors, clusterable_vectors
+    make_model, embedder, all_sentences, object_vectors, clusterable_vectors
 ):
     annotator = DiverseExemplarAnnotator(n_exemplars=3)
-    model = make_model(annotators=[annotator]).fit(
-        all_sentences, object_vectors, clusterable_vectors
-    )
+    builder = KeyphraseBuilder(n_jobs=1, embedder=embedder)
+    builder.fit_transform(all_sentences)
+    model = make_model(
+        annotators=[
+            annotator,
+            CentralKeyphraseAnnotator(builder, embedder, n_keyphrases=3),
+        ]
+    ).fit(all_sentences, object_vectors, clusterable_vectors)
 
     for layer in model.cluster_layers_:
         expected = diverse_exemplars(
@@ -420,6 +519,14 @@ def test_fit_runs_the_given_annotators(
         )
         assert (layer.exemplars, layer.exemplar_indices) == expected
     assert annotator.null_topic is None
+
+    # fit built no keyphrase corpus of its own, and copied the annotator's keyphrases
+    assert not hasattr(model, "object_x_keyphrase_matrix_")
+    for layer_id, layer in enumerate(model.cluster_layers_):
+        nodes = model.store_.tree.layer(layer_id)
+        stored = [model.store_.keyphrases[node] for node in nodes]
+        assert stored == layer.keyphrases
+        assert all(0 < len(phrases) <= 3 for phrases in stored)
 
 
 def test_fit_with_several_annotators_keeps_the_last_exemplars(
