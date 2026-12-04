@@ -611,7 +611,7 @@ class Toponymy:
         self._sync_layer_runtime_config()
         self._warn_about_custom_layers()
 
-        self.store_ = AnnotationStore.from_clusterer(self, objects, embedding_vectors)
+        self.store_ = Store.from_clusterer(self, objects, embedding_vectors)
         executor = Executor(self.store_)
 
         # Initialize other data structures
