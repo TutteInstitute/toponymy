@@ -10,11 +10,12 @@ from tqdm.auto import tqdm
 
 
 from toponymy.annotation import (
-    AnnotationState,
+    EntryState,
     Annotator,
-    AnnotationStore,
+    Store,
     Executor,
 )
+
 from toponymy.clustering import ToponymyClusterer, Clusterer
 from toponymy.embedding_wrappers import TextEmbedderProtocol
 from toponymy.exemplar_texts import exemplar_annotator
@@ -137,7 +138,7 @@ def _computed_values(store, name, nodes):
     """The value of a store annotation for each node, empty for nodes without one."""
     annotation = store[name]
     return [
-        annotation[node] if annotation.states[node] == AnnotationState.COMPUTED else ""
+        annotation[node] if annotation.states[node] == EntryState.COMPUTED else ""
         for node in nodes
     ]
 
@@ -237,7 +238,7 @@ class Toponymy:
         A list of ClusterLayer objects that represent the layers of the topic model.
     cluster_tree_: dict
         A dictionary that represents the tree of clusters.
-    store_: AnnotationStore
+    store_: Store
         The annotations computed for the nodes of the cluster tree.
     object_x_keyphrase_matrix_: np.array
         A numpy array of shape=(number_of_objects, number_of_keyphrases) that represents the objects and their keyphrases.
@@ -610,7 +611,7 @@ class Toponymy:
         self._sync_layer_runtime_config()
         self._warn_about_custom_layers()
 
-        self.store_ = AnnotationStore.from_clusterer(self, objects, embedding_vectors)
+        self.store_ = Store.from_clusterer(self, objects, embedding_vectors)
         executor = Executor(self.store_)
 
         # Initialize other data structures

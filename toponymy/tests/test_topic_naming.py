@@ -8,7 +8,7 @@ import numpy as np
 from tenacity import wait_none
 
 from toponymy import ToponymyClusterer
-from toponymy.annotation import AnnotationStore, Executor, AnnotationState
+from toponymy.annotation import Store, Executor, EntryState
 from toponymy.exemplar_texts import DiverseExemplarAnnotator
 from toponymy.llm_wrappers import (
     OllamaNamer,
@@ -34,7 +34,7 @@ def sm_newsgroups_executor_factory():
     embedding_vectors = embeddings
 
     def create_executor(use_exemplars=False):
-        store = AnnotationStore.from_clusterer(clusterer, objects, embedding_vectors)
+        store = Store.from_clusterer(clusterer, objects, embedding_vectors)
         executor = Executor(store)
 
         if use_exemplars:

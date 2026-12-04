@@ -239,14 +239,13 @@ class TopicNameAnnotator:
         "keyphrases",
     ]  # use it if it's there. don't if not.
     outputs = ["topic_names", "topic_name_embeddings"]
-    algorithm_input_type = {
+    input_specs = {
         "exemplars": "node",
         # The final names of the layers below, even when this annotator writes drafts
         "output_topics": DescendantsInput(source="topic_names"),
         "subtopics": "node",
         "keyphrases": "node",
     }
-    algorithm_output_type = "node"
     execution_mode: str
     execution_strategy = LayerExecutionStrategy(Order.BOTTOM_UP)
     max_tokens: int | None = None
@@ -267,8 +266,8 @@ class TopicNameAnnotator:
                 "output_explanations",
             ]
             self.outputs = self.outputs + ["topic_summaries", "topic_explanations"]
-            self.algorithm_input_type = {
-                **self.algorithm_input_type,
+            self.input_specs = {
+                **self.input_specs,
                 "output_summaries": DescendantsInput(source="topic_summaries"),
                 "output_explanations": DescendantsInput(source="topic_explanations"),
             }
@@ -532,7 +531,7 @@ class TopicDisambiguationAnnotator:
     inputs = ("draft_topic_names", "draft_topic_name_embeddings")
     optional_inputs = ("exemplars", "keyphrases", "subtopics", "child_topics")
     outputs = ("topic_names", "topic_name_embeddings", "disambiguation_status")
-    algorithm_input_type = {
+    input_specs = {
         "draft_topic_names": MultiNodeInput(groups="layers"),
         "draft_topic_name_embeddings": "multinode",
         "exemplars": "multinode",
@@ -540,7 +539,7 @@ class TopicDisambiguationAnnotator:
         "subtopics": "multinode",
         "child_topics": GroupDescendantsInput(from_output="topic_names", depth=1),
     }
-    algorithm_output_type = "multinode"
+    output_spec = "multinode"
     temperature = 0.4
     max_passes = 2
 

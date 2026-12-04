@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from sklearn.exceptions import NotFittedError
 
-from toponymy.annotation import AnnotationStore, Executor, NodeId
+from toponymy.annotation import Store, Executor, NodeId
 from toponymy.keyphrases import (
     BM25KeyphraseAnnotator,
     CentralKeyphraseAnnotator,
@@ -39,7 +39,7 @@ def fitted_clusterer(clusterer, clusterable_vectors, object_vectors):
 
 @pytest.fixture
 def store(fitted_clusterer):
-    return AnnotationStore.from_clusterer(fitted_clusterer)
+    return Store.from_clusterer(fitted_clusterer)
 
 
 @pytest.fixture
