@@ -367,7 +367,7 @@ class SubmodularExemplarAnnotator:
 
     inputs = ("cluster_objects", "cluster_object_vectors", "cluster_object_indices")
     outputs = ("exemplars", "exemplar_original_indices")
-    kind = "exemplar"
+    role = "exemplar"
 
     def __init__(
         self,
@@ -580,7 +580,7 @@ class RandomExemplarAnnotator:
 
     inputs = ("cluster_objects", "cluster_object_indices")
     outputs = ("exemplars", "exemplar_original_indices")
-    kind = "exemplar"
+    role = "exemplar"
 
     def __init__(
         self,
@@ -869,7 +869,7 @@ class DiverseExemplarAnnotator:
         "cluster_object_indices",
     )
     outputs = ("exemplars", "exemplar_original_indices")
-    kind = "exemplar"
+    role = "exemplar"
 
     def __init__(
         self,

@@ -268,8 +268,10 @@ class TopicNameAnnotator:
             self.outputs = self.outputs + ["topic_summaries", "topic_explanations"]
             self.input_specs = {
                 **self.input_specs,
-                "output_summaries": DescendantsInput(source="topic_summaries"),
-                "output_explanations": DescendantsInput(source="topic_explanations"),
+                "output_summaries": DescendantsInput(from_output="topic_summaries"),
+                "output_explanations": DescendantsInput(
+                    from_output="topic_explanations"
+                ),
             }
         if isinstance(self.llm_namer, LLMWrapper):
             self.execution_mode = "sync"

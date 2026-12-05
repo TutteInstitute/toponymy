@@ -45,6 +45,9 @@ T = TypeVar("T")
 
 _RESERVED = {
     "annotate",
+    "aannotate",
+    "produce",
+    "aproduce",
     "inputs",
     "optional_inputs",
     "outputs",
@@ -1153,7 +1156,7 @@ class Store(Mapping[str, Any]):
             return entries[name]
         except KeyError:
             raise AttributeError(
-                f"{type(self).__name__} has no entry " f"or attribute {name!r}"
+                f"{type(self).__name__} has no entry or attribute {name!r}"
             ) from None
 
     def _check_addable(
@@ -1313,6 +1316,7 @@ class Annotator(Protocol):
         computed for a unit, otherwise that unit is recorded as failed.
     outputs : Sequence[str]
         Names of the annotations ``annotate`` produces.
+
     input_specs : str, InputSpec or Mapping, optional
         How each input is read. A string naming an input spec (such as ``"node"``)
         or an ``InputSpec`` instance applies to every name in ``inputs`` and
@@ -1322,16 +1326,20 @@ class Annotator(Protocol):
         How outputs are written: ``"node"`` (one value per node) or
         ``"multinode"`` (one mapping of node to value for each group), or an
         ``OutputSpec`` instance. Defaults to ``"node"``.l_inputs``. All the output kinds must be the same.
+    execution_mode : str
+        ``"sync"`` (the default) calls ``annotate``; ``"async"`` calls
+        ``aannotate``. An annotator may define both.
 
     The following are not declared on the protocol because they can be omitted:
 
     optional_inputs : Sequence[str]
         Input names passed to ``annotate`` only when the annotation exists in the
         store and is computed for the unit.
-    kind : str or None
+    role : str or None
         What the annotator is for, ``None`` if omitted. ``"exemplar"`` marks an annotator
         that selects exemplars; ``Toponymy`` gives one with an unset ``null_topic``
         the mean embedding vector.
+
 
     Notes
     -----
@@ -1346,6 +1354,8 @@ class Annotator(Protocol):
       groups; without ``groups`` it is gathered over another input's groups.
     - ``"layer"``: a mapping of the values for the selected nodes of a layer, with
       one ``annotate`` call per layer. See ``LayerInput``.
+    - ``"corpus"``: the whole value of a corpus entry. It's a ``RunInput``: read
+      once per run, the same for every unit, whatever nodes the run selects.
     """
 
     inputs: Sequence[str]
@@ -1383,6 +1393,52 @@ class Annotator(Protocol):
         -----
         An exception raised here marks the unit's outputs as failed and is recorded
         in the failures that ``Executor.run`` returns. The run then continues.
+        """
+        ...
+
+
+@runtime_checkable
+class Producer(Protocol):
+    """Structural contract for a producer of corpus entries.
+
+    A producer writes corpus entries, one value for the whole corpus per output.
+    ``Executor.run`` reads its inputs once, calls ``produce`` once and writes the
+    returned values. Like annotators, producers are duck-typed; the executor
+    tells them apart by method: ``produce`` or ``aproduce`` for a producer,
+    ``annotate`` or ``aannotate`` for an annotator.
+
+    Attributes
+    ----------
+    inputs : Sequence[str]
+        Names of the entries passed to ``produce`` as keyword arguments.
+    outputs : Sequence[str]
+        Names of the corpus entries ``produce`` writes. A producer can't read an
+        entry it writes.
+
+    The following can be omitted:
+
+    optional_inputs : Sequence[str]
+        Inputs passed only when the entry exists and its value is available.
+    input_specs : str, RunInput or Mapping
+        A string naming a run input spec or a ``RunInput`` instance, applied to
+        every input, or a mapping from each name in ``inputs`` and
+        ``optional_inputs`` to one. Defaults to ``"corpus"``.
+    execution_mode : str
+        ``"sync"`` (the default) calls ``produce``; ``"async"`` calls
+        ``aproduce``. A producer may define both.
+
+    A producer has no ``output_spec``: it always writes corpus entries.
+    """
+
+    inputs: Sequence[str]
+    outputs: Sequence[str]
+
+    def produce(self, **kwargs: Any) -> Mapping[str, Any]:
+        """Return a value for each name in ``outputs`` and no others.
+
+        Otherwise the run raises ``ValueError`` and writes nothing. An exception
+        raised here marks every output FAILED; ``Executor.run`` returns the
+        failures as ``{store name: reason}``.
         """
         ...
 
@@ -1434,8 +1490,28 @@ class Runner:
 
 
 class InputSpec:
+    """Base of every input spec: which entry an input reads and how it's wired.
+
+    A ``UnitInput`` is read for each unit; a ``RunInput`` once per run.
+    """
+
     source = None
     from_output = None
+    entry_kind = "annotation"
+    # Whether this input may read an entry its run writes. Only an input that
+    # never reads the unit's own nodes (such as descendants) should allow it,
+    # since otherwise it would read the values being overwritten.
+    can_read_run_outputs = False
+
+
+class UnitInput(InputSpec):
+    """An input read for each unit; its value can depend on the unit.
+
+    ``prepare`` runs once per run, ``units`` can define the units, and
+    ``gather`` returns the value for one unit. An input reading this run's
+    outputs (``from_output``) is neither prepared nor asked for units, since
+    this run's values only exist while its units run.
+    """
 
     @property
     def required_order(self):
@@ -1459,7 +1535,7 @@ class InputSpec:
 
 
 @dataclass(frozen=True, kw_only=True)
-class GroupedInputSpec(InputSpec):
+class GroupedInputSpec(UnitInput):
     """Base for inputs gathered over a group of nodes.
 
     ``gather`` returns a mapping of node to value over the group, and raises
@@ -1481,7 +1557,7 @@ class GroupedInputSpec(InputSpec):
 
 
 @dataclass(frozen=True)
-class NodeInput(InputSpec):
+class NodeInput(UnitInput):
     source: Optional[str] = None
     from_output: Optional[str] = None
 
@@ -1493,10 +1569,11 @@ class NodeInput(InputSpec):
 
 
 @dataclass(frozen=True)
-class DescendantsInput(InputSpec):
+class DescendantsInput(UnitInput):
     depth: Optional[int] = None
     source: Optional[str] = None
     from_output: Optional[str] = None
+    can_read_run_outputs = True
 
     @property
     def required_order(self):
@@ -1569,8 +1646,15 @@ class GroupDescendantsInput(GroupedInputSpec):
     ``annotate`` receives a mapping of node to ``{descendant: value}``, within
     ``depth`` edges as for ``AnnotationTree.descendants``. Descendants without a
     computed value are left out, so the input is always available.
+
+    It can read an entry its run writes, seeing the values written so far: a
+    node's descendants never include the node itself. Within a group, though, a
+    descendant can be another node of the same group, whose value is also being
+    written. Groups of a single layer, such as those from ``LayerInput``, can't
+    contain one, since descendants are always in lower layers.
     """
 
+    can_read_run_outputs = True
     depth: Optional[int] = None
 
     def gather(self, annotation, unit, prepared):
@@ -1582,7 +1666,14 @@ class GroupDescendantsInput(GroupedInputSpec):
 
 
 @dataclass(frozen=True)
-class PrepareMethodNodeInput(InputSpec):
+class PrepareMethodNodeInput(UnitInput):
+    """Pass every unit the value an annotator method computes once per run.
+
+    The method receives the computed values of the selected nodes, so the value
+    depends on the node selection. That's why this is a per-unit input rather
+    than a ``RunInput``, which always reads the whole entry.
+    """
+
     method: str
     source: Optional[str] = None
     from_output: Optional[str] = None
@@ -1592,6 +1683,58 @@ class PrepareMethodNodeInput(InputSpec):
 
     def gather(self, annotation, unit, prepared):
         return prepared
+
+
+class RunInput(InputSpec):
+    """An input read once per run, with the same value for every unit.
+
+    A run is one execution of one source. ``read`` receives the whole entry,
+    whatever nodes the run selects, and returns the value passed to the source.
+    Every unit of an annotator receives the same object, so treat it as
+    read-only: a mutation is seen by every later unit. ``read`` raises
+    ``NotAvailable`` when the value doesn't exist. For a required input the
+    run then doesn't happen (``InputNotAvailable``); an optional input is left
+    out.
+
+    A run input is read before anything is written, so it can't use
+    ``from_output``.
+    """
+
+    def read(self, entry):
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class CorpusInput(RunInput):
+    """Read the whole value of a corpus entry."""
+
+    entry_kind = "corpus"
+    source: Optional[str] = None
+
+    def read(self, entry):
+        if entry.state is not EntryState.COMPUTED:
+            raise NotAvailable(f"{entry.name!r} is {entry.state.value}")
+        return entry.value
+
+
+class InputNotAvailable(RuntimeError):
+    """A required run input's entry exists but its value isn't available, so the
+    run didn't happen.
+
+    Nothing was written. (A required input whose entry isn't in the store at all
+    raises ``KeyError`` when the run is planned.) ``source`` is the annotator or
+    producer, ``input`` the input's name, ``entry`` the store name it reads, and
+    ``state`` that entry's state, or None when the entry has no single state (an
+    annotation).
+    """
+
+    def __init__(self, source, input, entry, state):
+        self.source, self.input, self.entry, self.state = source, input, entry, state
+        condition = "isn't available" if state is None else f"is {state.value}"
+        super().__init__(
+            f"{type(source).__name__} didn't run: required input {input!r} "
+            f"reads {entry!r}, which {condition}"
+        )
 
 
 class OutputSpec:
@@ -1637,6 +1780,7 @@ INPUT_SPECS = {
     "layer": LayerInput,
     "multinode": MultiNodeInput,
     "prepare_method": PrepareMethodNodeInput,
+    "corpus": CorpusInput,
 }
 OUTPUT_SPECS = {
     "node": NodeOutput,
@@ -1659,16 +1803,60 @@ def _reject_replaced_contract_fields(source):
         )
 
 
-def _validate_annotator_contract(annotator):
-    required = ("inputs", "outputs", "annotate")
-    missing = [name for name in required if not hasattr(annotator, name)]
+def _check_source_method(source, mode, sync_method, async_method):
+    method, other = (
+        (sync_method, async_method) if mode == "sync" else (async_method, sync_method)
+    )
+    if callable(getattr(source, method, None)):
+        return
+    hint = ""
+    if callable(getattr(source, other, None)):
+        wanted = "async" if mode == "sync" else "sync"
+        hint = f"; it defines {other}, so set execution_mode = {wanted!r}"
+    raise TypeError(
+        f"{type(source).__name__} has execution_mode={mode!r} but no "
+        f"{method} method{hint}"
+    )
+
+
+def _validate_annotator_contract(annotator, mode):
+    missing = [name for name in ("inputs", "outputs") if not hasattr(annotator, name)]
     if missing:
-        raise TypeError(
-            f"an Annotator needs inputs, outputs and annotate; missing {missing}"
-        )
-    if not callable(getattr(annotator, "annotate", None)):
-        raise TypeError("annotator.annotate must be callable")
+        raise TypeError(f"an annotator needs inputs and outputs; missing {missing}")
+    _check_source_method(annotator, mode, "annotate", "aannotate")
     _reject_replaced_contract_fields(annotator)
+
+
+def _validate_producer_contract(producer, mode):
+    missing = [name for name in ("inputs", "outputs") if not hasattr(producer, name)]
+    if missing:
+        raise TypeError(f"a producer needs inputs and outputs; missing {missing}")
+    _check_source_method(producer, mode, "produce", "aproduce")
+    _reject_replaced_contract_fields(producer)
+    if hasattr(producer, "output_spec"):
+        raise TypeError(
+            f"{type(producer).__name__} declares output_spec, but a producer "
+            "always writes corpus entries; remove it"
+        )
+
+
+def _source_kind(source) -> str:
+    """Tell an annotator from a producer by the methods it has."""
+    annotates = any(
+        callable(getattr(source, m, None)) for m in ("annotate", "aannotate")
+    )
+    produces = any(callable(getattr(source, m, None)) for m in ("produce", "aproduce"))
+    if annotates and produces:
+        raise TypeError(
+            f"{type(source).__name__} has both annotate and produce methods; "
+            "a source is either an annotator or a producer"
+        )
+    if not (annotates or produces):
+        raise TypeError(
+            f"{type(source).__name__} is neither an annotator (annotate or "
+            "aannotate) nor a producer (produce or aproduce)"
+        )
+    return "producer" if produces else "annotator"
 
 
 def _make_input_spec(value):
@@ -1717,17 +1905,54 @@ def _parse_input_specs(source, default):
     for name, spec in specs.items():
         if spec.source is not None and spec.from_output is not None:
             raise ValueError(f"input {name!r} can't set both source and from_output")
+        if isinstance(spec, RunInput) and spec.from_output is not None:
+            raise ValueError(
+                f"input {name!r} is a run input, which is read before anything is "
+                "written, so it can't use from_output"
+            )
     return specs
 
 
-def parse_annotator_input_specs(annotator):
-    """Return ``{input name: InputSpec}`` from an annotator's ``input_specs``.
+def _spec_label(spec):
+    """The name a spec was likely declared with, e.g. 'node', else its class."""
+    for name, cls in INPUT_SPECS.items():
+        if type(spec) is cls:
+            return repr(name)
+    return type(spec).__name__
 
-    A string or an ``InputSpec`` instance applies to every name in ``inputs``
-    and ``optional_inputs``; a mapping must give one for each of those names.
-    Defaults to ``"node"``.
+
+def parse_annotator_input_specs(annotator):
+    """Return ``{input name: input spec}`` from an annotator's ``input_specs``.
+
+    A string or an input spec instance applies to every name in ``inputs`` and
+    ``optional_inputs``; a mapping must give one for each of those names. Each
+    spec must be a ``UnitInput`` or a ``RunInput``. Defaults to ``"node"``.
     """
-    return _parse_input_specs(annotator, default="node")
+    specs = _parse_input_specs(annotator, default="node")
+    for name, spec in specs.items():
+        if not isinstance(spec, (UnitInput, RunInput)):
+            raise TypeError(
+                f"input {name!r} has input spec {type(spec).__name__}, which is "
+                "neither a UnitInput nor a RunInput"
+            )
+    return specs
+
+
+def parse_producer_input_specs(producer):
+    """Return ``{input name: RunInput}`` from a producer's ``input_specs``.
+
+    Same forms as for annotators, but every spec must be a ``RunInput``.
+    Defaults to ``"corpus"``.
+    """
+    specs = _parse_input_specs(producer, default="corpus")
+    for name, spec in specs.items():
+        if not isinstance(spec, RunInput):
+            raise TypeError(
+                f"producer input {name!r} has input spec {_spec_label(spec)}, "
+                "which is read per unit; producers only take run inputs, such "
+                "as 'corpus'"
+            )
+    return specs
 
 
 def parse_annotator_output_spec(annotator):
@@ -1753,9 +1978,29 @@ def parse_annotator_output_spec(annotator):
     return output_spec
 
 
+_A_KIND = {"annotation": "an annotation", "corpus": "a corpus entry"}
+_KINDS = {"annotation": "annotations", "corpus": "corpus entries"}
+
+
+def _input_kind_mismatch(source, name, store_name, entry_kind, spec, source_writes):
+    """helper for a useful mismatched kind now that there are defaults"""
+    defaulted = "" if hasattr(source, "input_specs") else " (the default)"
+    message = (
+        f"input {name!r} reads {store_name!r}, {_A_KIND[entry_kind]}, but its "
+        f"input spec is {_spec_label(spec)}{defaulted}, which reads "
+        f"{_KINDS[spec.entry_kind]}"
+    )
+    if entry_kind == "corpus":
+        return message + f"; declare it in input_specs, e.g. {{{name!r}: 'corpus'}}"
+    if source_writes == "corpus":
+        return message + "; use a run input that reads annotations"
+    return message + "; use a spec that reads annotations, such as 'node' or 'layer'"
+
+
 @dataclass
-class RunContext:
-    specs: dict
+class AnnotatorRunContext:
+    specs: dict  # per-unit input specs
+    run_values: dict  # run inputs
     output: Any
     outputs: tuple[str, ...]
     reads_from: dict[str, str]
@@ -1763,11 +2008,22 @@ class RunContext:
     prepared: dict
     unit_groups: list[list[Any]]
     required_inputs: set[str]
-    in_place: set[str]
+    keeps_previous: set[str]
+
+
+@dataclass
+class ProducerRunContext:
+    inputs: dict  # run inputs, read once
+    outputs: tuple[str, ...]
+    writes_to: dict[str, str]
 
 
 class Executor:
-    """Executes annotators against its annotation store."""
+    """Runs annotators and producers against a store.
+
+    An annotator writes annotations, one unit at a time; a producer writes
+    corpus entries, once per run. ``run`` tells them apart by method.
+    """
 
     def __init__(self, store: Store, runner: Runner = None):
         self.store = store
@@ -1777,37 +2033,66 @@ class Executor:
     def tree(self) -> AnnotationTree:
         return self.store.tree
 
-    def _prepare_run(
-        self,
-        annotator: Annotator,
-        *,
-        nodes: Iterable[NodeId] | None = None,
-        input_names: Mapping[str, str] | None = None,
-        output_names: Mapping[str, str] | None = None,
-    ) -> RunContext:
+    def _read_run_inputs(self, source, specs, reads_from, required_inputs):
+        """Read each run input once.
 
-        _validate_annotator_contract(annotator)
-        specs = parse_annotator_input_specs(annotator)
-        output = parse_annotator_output_spec(annotator)
-        required_inputs = set(annotator.inputs)
-        optional_inputs = set(getattr(annotator, "optional_inputs", ()))
-        outputs = tuple(annotator.outputs)
+        Raises ``InputNotAvailable`` for a required input whose value isn't
+        available; an optional one is left out.
+        """
+        values = {}
+        for name, spec in specs.items():
+            entry = self.store[reads_from[name]]
+            try:
+                values[name] = spec.read(entry)
+            except NotAvailable as error:
+                if name in required_inputs:
+                    raise InputNotAvailable(
+                        source, name, reads_from[name], getattr(entry, "state", None)
+                    ) from error
+        return values
+
+    def _resolve_wiring(
+        self,
+        source,
+        specs,
+        *,
+        output_kind: str,
+        input_names: Mapping[str, str] | None,
+        output_names: Mapping[str, str] | None,
+    ):
+        """Map a source's inputs and outputs to store names, and check them.
+
+        Returns the specs to read, without the optional inputs missing from the
+        store; ``reads_from`` and ``writes_to``, from the source's names to store
+        names; and the output names not yet in the store, which the caller adds
+        as the kind of entry its source writes, once preparation succeeds.
+
+        An input may read an entry the run also writes only if its spec has
+        ``can_read_run_outputs = True``, such as descendants; it then sees the
+        values written so far. Inputs reading by name and through ``from_output``
+        are treated alike.
+        """
+        inputs = tuple(source.inputs)
+        optional_inputs = tuple(getattr(source, "optional_inputs", ()))
+        outputs = tuple(source.outputs)
         input_names = dict(input_names or {})
         output_names = dict(output_names or {})
 
-        # Wiring of the annotator's inputs and outputs to the store names
-        if set(output_names) - set(outputs):
-            raise ValueError(
-                f"output_names has unknown outputs: {sorted(set(output_names) - set(outputs))}"
-            )
+        duplicates = sorted({name for name in outputs if outputs.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"outputs has duplicate names: {duplicates}")
+
+        unknown = set(output_names) - set(outputs)
+        if unknown:
+            raise ValueError(f"output_names has unknown outputs: {sorted(unknown)}")
         writes_to = {name: output_names.get(name, name) for name in outputs}
         if len(set(writes_to.values())) != len(writes_to):
-            raise ValueError(f"two outputs write to the same annotation: {writes_to}")
+            raise ValueError(f"two outputs write to the same entry: {writes_to}")
+        written = set(writes_to.values())
 
-        if set(input_names) - set(specs):
-            raise ValueError(
-                f"input_names has unknown inputs: {sorted(set(input_names) - set(specs))}"
-            )
+        unknown = set(input_names) - set(specs)
+        if unknown:
+            raise ValueError(f"input_names has unknown inputs: {sorted(unknown)}")
         reads_from = {}
         for name, spec in specs.items():
             if spec.from_output is None:
@@ -1823,43 +2108,49 @@ class Executor:
             else:
                 reads_from[name] = writes_to[spec.from_output]
 
-        ## TODO: in-between check will be generalized at a later step
-        for name in specs:
-            entry = self.store.get(reads_from[name])
-            if entry is not None and not isinstance(entry, BaseAnnotation):
-                raise TypeError(
-                    f"input {name!r} reads {reads_from[name]!r}, which is "
-                    "not an annotation"
+        for name, spec in specs.items():
+            if reads_from[name] in written and not spec.can_read_run_outputs:
+                raise ValueError(
+                    f"input {name!r} reads {reads_from[name]!r}, which this run "
+                    f"also writes, but {type(spec).__name__} can't read the run's "
+                    "outputs; only an input with can_read_run_outputs = True, "
+                    "such as descendants, can"
                 )
 
-        available = set(self.store) | set(writes_to.values())
-        missing_required = [
-            name
-            for name in required_inputs
-            if name in specs and reads_from[name] not in available
-        ]
+        # An entry this run creates has the kind its source writes.
+        def kind_of(store_name):
+            entry = self.store.get(store_name)
+            if entry is not None:
+                return entry.kind
+            return output_kind if store_name in written else None
+
+        for name, spec in specs.items():
+            kind = kind_of(reads_from[name])
+            if kind is not None and kind != spec.entry_kind:
+                raise TypeError(
+                    _input_kind_mismatch(
+                        source, name, reads_from[name], kind, spec, output_kind
+                    )
+                )
+
+        available = set(self.store) | written
+        missing_required = sorted(
+            {reads_from[name] for name in inputs if reads_from[name] not in available}
+        )
         if missing_required:
-            missing_store_names = sorted(
-                {reads_from[name] for name in missing_required}
-            )
-            raise KeyError(f"missing input annotation(s): {missing_store_names}")
+            raise KeyError(f"missing input entries: {missing_required}")
 
         missing_optional = [
-            name
-            for name in optional_inputs
-            if name in specs and reads_from[name] not in available
+            name for name in optional_inputs if reads_from[name] not in available
         ]
         if missing_optional:
-            explicit_missing = [
-                name for name in missing_optional if name in input_names
-            ]
-            if explicit_missing:
-                missing_store_names = sorted(
-                    {reads_from[name] for name in explicit_missing}
-                )
+            explicit = sorted(
+                {reads_from[name] for name in missing_optional if name in input_names}
+            )
+            if explicit:
                 warn(
-                    f"missing explicitly-wired optional input annotation(s) will be ignored: "
-                    f"{missing_store_names}"
+                    "missing explicitly-wired optional input entries will be "
+                    f"ignored: {explicit}"
                 )
             specs = {
                 name: spec
@@ -1867,44 +2158,104 @@ class Executor:
                 if name not in missing_optional
             }
 
+        writers = "annotators" if output_kind == "annotation" else "producers"
         new_outputs = []
         for store_name in writes_to.values():
-            if store_name in self.store:
-                annotation = self.store[store_name]
-                ### XXX TODO: change this check once accepting corpus entries as outputs
-                if not isinstance(annotation, BaseAnnotation):
-                    raise TypeError(f"output {store_name!r} is not an annotation")
-                if isinstance(annotation, IndexedAnnotation):
-                    raise TypeError(
-                        f"output annotation {store_name!r} must not be an "
-                        f"IndexedAnnotation"
-                    )
-            else:
+            entry = self.store.get(store_name)
+            if entry is None:
                 self.store._check_addable(store_name)
                 new_outputs.append(store_name)
+            elif entry.kind != output_kind:
+                raise TypeError(
+                    f"output {store_name!r} is {_A_KIND[entry.kind]}, but "
+                    f"{writers} write {_KINDS[output_kind]}"
+                )
+            elif isinstance(entry, IndexedAnnotation):
+                raise TypeError(
+                    f"output annotation {store_name!r} must not be an "
+                    "IndexedAnnotation"
+                )
 
-        for store_name in new_outputs:
-            self.store.add(Annotation(store_name, self.tree))
+        return specs, reads_from, writes_to, new_outputs
 
-        selected_nodes = (
-            self.store.tree.nodes
-            if nodes is None
-            else tuple(self.store.tree.check(node) for node in nodes)
+    def _prepare_annotator_run(
+        self,
+        annotator: Annotator,
+        mode: str,
+        *,
+        nodes: Iterable[NodeId] | None = None,
+        input_names: Mapping[str, str] | None = None,
+        output_names: Mapping[str, str] | None = None,
+    ) -> AnnotatorRunContext:
+
+        _validate_annotator_contract(annotator, mode)
+        specs = parse_annotator_input_specs(annotator)
+        output = parse_annotator_output_spec(annotator)
+        specs, reads_from, writes_to, new_outputs = self._resolve_wiring(
+            annotator,
+            specs,
+            output_kind="annotation",
+            input_names=input_names,
+            output_names=output_names,
         )
 
-        # Run the prepare step on each input spec if it defines one
-        # Note that this runs on the subset of nodes to be run on the annotator, which
-        # might not be the behaviour expected for some of the preparation steps.
-        # will adapt this later as needed.
-        prepared = {
-            name: spec.prepare(annotator, self.store[reads_from[name]], selected_nodes)
-            for name, spec in specs.items()
+        run_specs = {
+            input_name: spec
+            for input_name, spec in specs.items()
+            if isinstance(spec, RunInput)
         }
-        # Determine the units to apply .annotate to
+        unit_specs = {
+            input_name: spec
+            for input_name, spec in specs.items()
+            if not isinstance(spec, RunInput)
+        }
+        written = set(writes_to.values())
+        during_run = {name for name in unit_specs if reads_from[name] in written}
+        for name, spec in unit_specs.items():
+            defines_units_or_prepares = isinstance(
+                spec, (LayerInput, PrepareMethodNodeInput)
+            ) or (isinstance(spec, MultiNodeInput) and spec.groups is not None)
+            if spec.from_output is not None and defines_units_or_prepares:
+                raise ValueError(
+                    f"input {name!r} reads this run's output {spec.from_output!r}, "
+                    f"so it can't define units or be prepared "
+                    f"({type(spec).__name__}); this run's values only exist "
+                    "while its units run"
+                )
+        required_inputs = set(annotator.inputs)
+
+        # Read once, before anything else. A required run input that isn't
+        # available raises InputNotAvailable, leaving the store untouched.
+        run_values = self._read_run_inputs(
+            annotator, run_specs, reads_from, required_inputs
+        )
+
+        selected_nodes = (
+            self.tree.nodes
+            if nodes is None
+            else tuple(self.tree.check(node) for node in nodes)
+        )
+
+        # Inputs reading this run's outputs are neither prepared nor asked for
+        # units: this run's values only exist while its units run.
+        # Note that prepare runs on the subset of nodes to be run on the
+        # annotator, which might not be the behaviour expected for some of the
+        # preparation steps. Will adapt this later as needed.
+        pre_run_specs = {
+            input_name: spec
+            for input_name, spec in unit_specs.items()
+            if input_name not in during_run
+        }
+        prepared = {name: None for name in unit_specs}
+        for name, spec in pre_run_specs.items():
+            prepared[name] = spec.prepare(
+                annotator, self.store[reads_from[name]], selected_nodes
+            )
+
         selected = set(selected_nodes)
         unit_sources = [
             groups
-            for name, spec in specs.items()
+            for name, spec in pre_run_specs.items()
             if (
                 groups := spec.units(
                     annotator,
@@ -1917,15 +2268,14 @@ class Executor:
         ]
         if len(unit_sources) > 1:
             raise ValueError("only one input may define the units")
+        if unit_sources and isinstance(output, NodeOutput):
+            raise ValueError(
+                "an input groups nodes into units, so output_spec must be "
+                "'multinode', not 'node'"
+            )
         if unit_sources:
-            if isinstance(output, NodeOutput):
-                raise ValueError(
-                    "an input groups nodes into units, so output_spec must be "
-                    "'multinode', not 'node'"
-                )
-            unit_groups = unit_sources[0]
             seen, result = set(), []
-            for group in unit_groups:
+            for group in unit_sources[0]:
                 group = tuple(sorted(self.tree.check(n) for n in group))
                 if not selected.issuperset(group):
                     raise ValueError(f"group {group} has nodes outside the selection")
@@ -1937,7 +2287,7 @@ class Executor:
         elif isinstance(output, NodeOutput):
             grouped = [
                 name
-                for name, spec in specs.items()
+                for name, spec in unit_specs.items()
                 if isinstance(spec, GroupedInputSpec)
             ]
             if grouped:
@@ -1953,11 +2303,10 @@ class Executor:
             "execution_strategy",
             SequentialExecutionStrategy(),
         )
-
         unit_groups = [list(group) for group in strategy.group_units(units)]
-        written_annotations = set(writes_to.values())
 
-        for name, spec in specs.items():
+        written_annotations = set(writes_to.values())
+        for name, spec in unit_specs.items():
             if reads_from[name] not in written_annotations:
                 continue
 
@@ -1976,23 +2325,62 @@ class Executor:
                     "Input values may be unavailable."
                 )
 
-        # A write to an annotation this run also reads keeps its old value on failure.
-        # Replace with more explicit instructions for handling in-place updates later
-        in_place = set(writes_to.values()) & {reads_from[n] for n in specs}
+        keeps_previous = {reads_from[name] for name in during_run}
 
-        return RunContext(
-            specs=specs,
+        # Created last, so a run rejected during preparation leaves the store
+        # untouched.
+        for store_name in new_outputs:
+            self.store.add(Annotation(store_name, self.tree))
+
+        return AnnotatorRunContext(
+            specs=unit_specs,
+            run_values=run_values,
             output=output,
-            outputs=outputs,
+            outputs=tuple(annotator.outputs),
             reads_from=reads_from,
             writes_to=writes_to,
             prepared=prepared,
             unit_groups=unit_groups,
             required_inputs=required_inputs,
-            in_place=in_place,
+            keeps_previous=keeps_previous,
         )
 
-    def _gather_inputs(self, context, unit):
+    def _prepare_producer_run(
+        self,
+        producer: Producer,
+        mode: str,
+        *,
+        nodes: Iterable[NodeId] | None,
+        input_names: Mapping[str, str] | None,
+        output_names: Mapping[str, str] | None,
+    ) -> ProducerRunContext:
+        if nodes is not None:
+            raise ValueError(
+                f"{type(producer).__name__} is a producer, which runs once for "
+                "the whole corpus; it takes no nodes"
+            )
+        _validate_producer_contract(producer, mode)
+        specs = parse_producer_input_specs(producer)
+        specs, reads_from, writes_to, new_outputs = self._resolve_wiring(
+            producer,
+            specs,
+            output_kind="corpus",
+            input_names=input_names,
+            output_names=output_names,
+        )
+        inputs = self._read_run_inputs(
+            producer, specs, reads_from, set(producer.inputs)
+        )
+        for store_name in new_outputs:
+            self.store.add(CorpusEntry(store_name))
+
+        return ProducerRunContext(
+            inputs=inputs,
+            outputs=tuple(producer.outputs),
+            writes_to=writes_to,
+        )
+
+    def _gather_unit_inputs(self, context, unit):
         kwargs = {}
         for name, spec in context.specs.items():
             try:
@@ -2006,7 +2394,11 @@ class Executor:
                     raise e
         return kwargs
 
-    def _record_failure(self, context, unit, error, failures):
+    def _inputs_for_unit(self, context, unit):
+        """The run inputs, read once, and the per-unit inputs gathered for ``unit``."""
+        return {**context.run_values, **self._gather_unit_inputs(context, unit)}
+
+    def _fail_unit(self, context, unit, error, failures):
         ## XXX for debugging. Remove later or use it with verbose.
         # import traceback
         # traceback.print_exception(
@@ -2019,11 +2411,11 @@ class Executor:
             context.output.fail(
                 self.store[store_name],
                 unit,
-                keep_computed=store_name in context.in_place,
+                keep_computed=store_name in context.keeps_previous,
             )
         failures[unit] = f"{type(error).__name__}: {error}"
 
-    def _write_result(self, context, unit, result, failures):
+    def _write_unit_result(self, context, unit, result, failures):
         if set(result) != set(context.outputs):
             raise ValueError(
                 f"expected outputs {context.outputs!r}, got {tuple(result)!r}"
@@ -2035,22 +2427,22 @@ class Executor:
                 context.output.fail(
                     self.store[store_name],
                     missing,
-                    keep_computed=store_name in context.in_place,
+                    keep_computed=store_name in context.keeps_previous,
                 )
                 for node in missing:
                     failures[node] = f"{name!r}: no value returned"
 
-    def _commit_outcomes(self, context, outcomes, failures):
+    def _commit_unit_outcomes(self, context, outcomes, failures):
         for outcome in outcomes:
             if outcome.error is not None:
-                self._record_failure(
+                self._fail_unit(
                     context,
                     outcome.unit,
                     outcome.error,
                     failures,
                 )
             else:
-                self._write_result(
+                self._write_unit_result(
                     context,
                     outcome.unit,
                     outcome.result,
@@ -2067,7 +2459,7 @@ class Executor:
                 f"use {'arun' if mode == 'async' else 'run'}"
             )
 
-    def _run_sync(
+    def _run_annotator(
         self,
         annotator: Annotator,
         *,
@@ -2083,24 +2475,25 @@ class Executor:
         ``{node: reason}`` for nodes a multinode annotator left out of its result.
         A failure keeps the old value of a node in an annotation the run also reads."""
 
-        self._check_execution_mode(annotator, "sync")
-
-        context = self._prepare_run(
-            annotator, nodes=nodes, input_names=input_names, output_names=output_names
+        context = self._prepare_annotator_run(
+            annotator,
+            "sync",
+            nodes=nodes,
+            input_names=input_names,
+            output_names=output_names,
         )
         failures = {}
 
         def invoke(unit):
-            inputs = self._gather_inputs(context, unit)
-            return annotator.annotate(unit, **inputs)
+            return annotator.annotate(unit, **self._inputs_for_unit(context, unit))
 
         for group in context.unit_groups:
             outcomes = self.runner.run(group, invoke)
-            self._commit_outcomes(context, outcomes, failures)
+            self._commit_unit_outcomes(context, outcomes, failures)
 
         return failures
 
-    async def arun(
+    async def _arun_annotator(
         self,
         annotator: Annotator,
         *,
@@ -2116,46 +2509,144 @@ class Executor:
         ``{node: reason}`` for nodes a multinode annotator left out of its result.
         A failure keeps the old value of a node in an annotation the run also reads."""
 
-        self._check_execution_mode(annotator, "async")
-
-        context = self._prepare_run(
-            annotator, nodes=nodes, input_names=input_names, output_names=output_names
+        context = self._prepare_annotator_run(
+            annotator,
+            "async",
+            nodes=nodes,
+            input_names=input_names,
+            output_names=output_names,
         )
         failures = {}
 
         async def invoke(unit):
-            inputs = self._gather_inputs(context, unit)
-            return await annotator.aannotate(unit, **inputs)
+            return await annotator.aannotate(
+                unit, **self._inputs_for_unit(context, unit)
+            )
 
         for group in context.unit_groups:
             outcomes = await self.runner.arun(group, invoke)
-            self._commit_outcomes(context, outcomes, failures)
+            self._commit_unit_outcomes(context, outcomes, failures)
         return failures
 
-    def run(
+    def _commit_producer_result(
+        self, context: ProducerRunContext, result
+    ) -> dict[str, str]:
+        if not isinstance(result, Mapping) or set(result) != set(context.outputs):
+            got = (
+                tuple(result) if isinstance(result, Mapping) else type(result).__name__
+            )
+            raise ValueError(f"expected outputs {context.outputs!r}, got {got!r}")
+        for name, value in result.items():
+            self.store[context.writes_to[name]].write(value)
+        return {}
+
+    def _fail_producer_run(self, context: ProducerRunContext, error) -> dict[str, str]:
+        reason = f"{type(error).__name__}: {error}"
+        for store_name in context.writes_to.values():
+            self.store[store_name].fail(reason)
+        return {store_name: reason for store_name in context.writes_to.values()}
+
+    def _run_producer(self, producer, *, nodes, input_names, output_names):
+        context = self._prepare_producer_run(
+            producer,
+            "sync",
+            nodes=nodes,
+            input_names=input_names,
+            output_names=output_names,
+        )
+        try:
+            result = producer.produce(**context.inputs)
+        except Exception as error:
+            return self._fail_producer_run(context, error)
+        return self._commit_producer_result(context, result)
+
+    async def _arun_producer(self, producer, *, nodes, input_names, output_names):
+        context = self._prepare_producer_run(
+            producer,
+            "async",
+            nodes=nodes,
+            input_names=input_names,
+            output_names=output_names,
+        )
+        try:
+            result = await producer.aproduce(**context.inputs)
+        except Exception as error:
+            return self._fail_producer_run(context, error)
+        return self._commit_producer_result(context, result)
+
+    async def arun(
         self,
-        annotator: Annotator,
+        source: Annotator | Producer,
         *,
         nodes: Iterable[NodeId] | None = None,
         input_names: Mapping[str, str] | None = None,
         output_names: Mapping[str, str] | None = None,
-    ) -> dict[NodeId | tuple[NodeId, ...], str]:
+    ) -> dict[NodeId | tuple[NodeId, ...] | str, str]:
+        """Run an annotator or producer with execution mode 'async'.
 
-        mode = getattr(annotator, "execution_mode", "sync")
-
-        if mode == "sync":
-            return self._run_sync(
-                annotator,
+        See ``run`` for the arguments, return value and errors.
+        """
+        self._check_execution_mode(source, "async")
+        if _source_kind(source) == "producer":
+            return await self._arun_producer(
+                source,
                 nodes=nodes,
                 input_names=input_names,
                 output_names=output_names,
             )
-        if mode == "async":
+        return await self._arun_annotator(
+            source,
+            nodes=nodes,
+            input_names=input_names,
+            output_names=output_names,
+        )
+
+    def run(
+        self,
+        source: Annotator | Producer,
+        *,
+        nodes: Iterable[NodeId] | None = None,
+        input_names: Mapping[str, str] | None = None,
+        output_names: Mapping[str, str] | None = None,
+    ) -> dict[NodeId | tuple[NodeId, ...] | str, str]:
+        """Run an annotator or a producer against the store.
+
+        Reads and writes the store names given by ``input_names={input:
+        store_name}`` and ``output_names={output: store_name}``; unlisted names
+        map to themselves. An input may read an entry the run also writes only
+        through ``from_output``.
+
+        For an annotator, return ``{unit: reason}`` for units that failed, and
+        ``{node: reason}`` for nodes a multinode annotator left out of its
+        result. A failure keeps the previous value of a node in an output the
+        run reads through ``from_output``. For a producer, return
+        ``{store name: reason}`` for each output of a failed run; a producer
+        takes no ``nodes``.
+
+         Raises ``KeyError`` if a required input's entry isn't in the store, and
+        ``InputNotAvailable``, writing nothing, if it exists but a required run
+        input's value isn't available.
+        """
+        if getattr(source, "execution_mode", "sync") == "async":
             return run_async(
                 self.arun(
-                    annotator,
+                    source,
                     nodes=nodes,
                     input_names=input_names,
                     output_names=output_names,
                 )
             )
+        self._check_execution_mode(source, "sync")
+        if _source_kind(source) == "producer":
+            return self._run_producer(
+                source,
+                nodes=nodes,
+                input_names=input_names,
+                output_names=output_names,
+            )
+        return self._run_annotator(
+            source,
+            nodes=nodes,
+            input_names=input_names,
+            output_names=output_names,
+        )

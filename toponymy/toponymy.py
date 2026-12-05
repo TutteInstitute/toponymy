@@ -63,7 +63,7 @@ def _exemplar_annotator_of(annotators):
 
 def _with_null_topic(annotator, null_topic):
     # TODO: drop once the store supports global annotations; the corpus mean is shared state.
-    is_exemplar = getattr(annotator, "kind", None) == "exemplar"
+    is_exemplar = getattr(annotator, "role", None) == "exemplar"
     if (
         is_exemplar
         and hasattr(annotator, "null_topic")
@@ -195,7 +195,7 @@ class Toponymy:
         Deprecated. Use verbose instead.
     annotators: List[Annotator], optional
         The annotators to run, in order, over the whole cluster tree. They must include one that outputs
-        ``exemplars`` and ``exemplar_original_indices``. An annotator with ``kind = "exemplar"`` and an unset
+        ``exemplars`` and ``exemplar_original_indices``. An annotator with ``role = "exemplar"`` and an unset
         ``null_topic`` gets the mean of the embedding vectors. If None, the exemplars are made with the exemplar_method given to fit, using the
         settings of the cluster layers.
         They may also include one that outputs ``keyphrases``. Then fit builds no keyphrase corpus of its own

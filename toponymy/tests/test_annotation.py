@@ -1,9 +1,11 @@
 import asyncio
 from collections import defaultdict
+from dataclasses import dataclass
 import pytest
 import threading
 import time
 from types import SimpleNamespace
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -15,10 +17,13 @@ from toponymy.annotation import (
     AnnotationTree,
     BaseAnnotation,
     CorpusEntry,
+    CorpusInput,
     DescendantsInput,
     EntryState,
     Executor,
+    GroupDescendantsInput,
     IndexedAnnotation,
+    InputNotAvailable,
     InputSpec,
     InvalidAnnotationTree,
     LayerExecutionStrategy,
@@ -32,8 +37,12 @@ from toponymy.annotation import (
     Order,
     parse_annotator_input_specs,
     parse_annotator_output_spec,
+    parse_producer_input_specs,
+    PrepareMethodNodeInput,
+    RunInput,
     Runner,
     Store,
+    UnitInput,
 )
 from toponymy.exemplar_texts import (
     DiverseExemplarAnnotator,
@@ -621,48 +630,9 @@ def test_descendants_input_has_no_order_requirement_for_store_input():
 
 
 def test_default_input_specs_have_no_order_requirement():
-    spec = InputSpec()
+    spec = UnitInput()
 
     assert spec.required_order is None
-
-
-def test_executor_in_place_failure_preserves_only_existing_values(valid_cluster_tree):
-    tree = AnnotationTree(valid_cluster_tree)
-
-    precomputed_node = NodeId(0, 0)
-    empty_node = NodeId(0, 1)
-    original_value = "original-topic"
-
-    topic = Annotation("topic", tree)
-    topic[precomputed_node] = original_value
-    # empty_node is intentionally left EMPTY
-
-    store = Store(tree, [topic])
-    executor = Executor(store)
-
-    class AlwaysFailInPlaceAnnotator:
-        # No required inputs, so annotate is called even when optional input is missing.
-        inputs = ()
-        optional_inputs = ("topic",)
-        outputs = ("topic",)
-
-        def annotate(self, unit, **kwargs):
-            raise RuntimeError("boom")
-
-    failures = executor.run(
-        AlwaysFailInPlaceAnnotator(),
-        nodes=(precomputed_node, empty_node),
-    )
-
-    assert set(failures) == {precomputed_node, empty_node}
-    assert all("RuntimeError: boom" in message for message in failures.values())
-
-    # Precomputed value is preserved for in-place failure.
-    assert store["topic"].states[precomputed_node] is EntryState.COMPUTED
-    assert store["topic"][precomputed_node] == original_value
-
-    # Empty in-place value is marked failed on failure.
-    assert store["topic"].states[empty_node] is EntryState.FAILED
 
 
 class TestInputAndOutputSpecs:
@@ -848,18 +818,6 @@ def test_executor_multinode_failure_fails_every_node_of_the_group(topic_store):
     assert all(states[node] is EntryState.COMPUTED for node in tree.layer(0))
 
 
-def test_executor_multinode_in_place_failure_keeps_computed_values(topic_store):
-    class RewritesTopic(LayerSizeAnnotator):
-        outputs = ("topic",)
-
-        def annotate(self, unit, topic):
-            raise RuntimeError("boom")
-
-    Executor(topic_store).run(RewritesTopic())
-
-    assert topic_store["topic"][NodeId(1, 2)] == "T1-2"
-
-
 def test_executor_multinode_groups_only_the_selected_nodes(topic_store):
     annotator = LayerSizeAnnotator()
     selected = (NodeId(0, 0), NodeId(0, 1), NodeId(1, 0))
@@ -937,21 +895,6 @@ def test_executor_layer_input_fails_a_layer_with_a_missing_input(topic_store):
     assert "not computed" in failures[layer]
 
 
-def test_executor_layer_in_place_failure_fails_only_nodes_without_a_value(
-    topic_store,
-):
-    class RewritesTopic(LayerInputSizeAnnotator):
-        outputs = ("topic",)
-
-    del topic_store["topic"][NodeId(0, 3)]
-
-    Executor(topic_store).run(RewritesTopic(), nodes=topic_store.tree.layer(0))
-
-    states = topic_store["topic"].states
-    assert states[NodeId(0, 0)] is EntryState.COMPUTED
-    assert states[NodeId(0, 3)] is EntryState.FAILED
-
-
 def test_executor_multinode_fails_a_node_left_out_of_the_result(topic_store):
     class LeavesOutOneNode(LayerInputSizeAnnotator):
         def annotate(self, unit, topic):
@@ -965,20 +908,6 @@ def test_executor_multinode_fails_a_node_left_out_of_the_result(topic_store):
 
     assert topic_store["layer_size"].states[NodeId(0, 3)] is EntryState.FAILED
     assert failures == {NodeId(0, 3): "'layer_size': no value returned"}
-
-
-def test_executor_multinode_in_place_keeps_the_value_of_a_node_left_out(
-    topic_store,
-):
-    class RewritesTopicExceptOneNode(LayerInputSizeAnnotator):
-        outputs = ("topic",)
-
-        def annotate(self, unit, topic):
-            return {"topic": {node: "new" for node in unit if node != NodeId(0, 3)}}
-
-    Executor(topic_store).run(RewritesTopicExceptOneNode())
-
-    assert topic_store["topic"][NodeId(0, 3)] == "T0-3"
 
 
 def test_executor_rejects_unknown_output_spec(example_executor):
@@ -2064,55 +1993,6 @@ class TestExecutorWithIndexedAnnotation:
         assert "created_first" not in store
 
 
-class TestExecutorWithCorpusEntries:
-    class Shout:
-        inputs = ("topic",)
-        outputs = ("loud",)
-
-        def annotate(self, unit, topic):
-            return {"loud": topic.upper()}
-
-    class WritesCorpusName:
-        inputs = ()
-        outputs = ("vocab",)
-
-        def annotate(self, unit):
-            return {"vocab": 1}
-
-    class ReadsCorpusName:
-        inputs = ("vocab",)
-        outputs = ("loud",)
-
-        def annotate(self, unit, vocab):
-            return {"loud": 1}
-
-    class OptionallyReadsCorpusName:
-        inputs = ("topic",)
-        optional_inputs = ("vocab",)
-        outputs = ("loud",)
-
-        def annotate(self, unit, topic, vocab=None):
-            return {"loud": topic}
-
-    @pytest.fixture
-    def store(self, topic_store):
-        topic_store.add(CorpusEntry("vocab", ["a", "b"]))
-        return topic_store
-
-    def test_runs_annotators_alongside_corpus_entries(self, store):
-        failures = Executor(store).run(self.Shout())
-
-        assert failures == {}
-        assert store.loud[NodeId(0, 0)] == "T0-0"
-        assert store.loud[NodeId(1, 2)] == "T1-2"
-        assert store.vocab.value == ["a", "b"]
-
-    def test_rejects_output_named_like_a_corpus_entry(self, store):
-        with pytest.raises(TypeError, match="not an annotation"):
-            Executor(store).run(self.WritesCorpusName())
-        assert store.vocab.value == ["a", "b"]
-
-
 class TestRunner:
     def test_runner_sync_executes_all_units(self):
         runner = Runner()
@@ -2285,3 +2165,724 @@ class TestExecutionStrategy:
         strategy = LayerExecutionStrategy(Order.BOTTOM_UP)
 
         assert list(strategy.group_units([])) == []
+
+
+class _AllValues(RunInput):
+    """Test-only run input: every computed value of an annotation."""
+
+    def read(self, annotation):
+        return annotation.computed()
+
+
+class _CountingCorpusInput(RunInput):
+    """Test-only corpus run input that counts its reads."""
+
+    entry_kind = "corpus"
+
+    def __init__(self):
+        self.reads = 0
+
+    def read(self, entry):
+        self.reads += 1
+        return CorpusInput().read(entry)
+
+
+class TestRunInputs:
+    def test_entry_kinds(self):
+        assert CorpusInput.entry_kind == "corpus"
+        assert _AllValues.entry_kind == "annotation"
+        assert NodeInput.entry_kind == "annotation"
+
+    def test_run_and_unit_inputs_are_separate_kinds_of_input_spec(self):
+        assert isinstance(CorpusInput(), InputSpec)
+        assert isinstance(CorpusInput(), RunInput)
+        assert not isinstance(CorpusInput(), UnitInput)
+        assert isinstance(NodeInput(), UnitInput)
+        assert not isinstance(NodeInput(), RunInput)
+
+    def test_corpus_input_reads_the_value(self):
+        assert CorpusInput().read(CorpusEntry("vocab", ["a"])) == ["a"]
+
+    def test_corpus_input_not_available_unless_computed(self):
+        empty = CorpusEntry("vocab")
+        failed = CorpusEntry("vocab")
+        failed.fail("boom")
+        for entry in (empty, failed):
+            with pytest.raises(NotAvailable, match="vocab"):
+                CorpusInput().read(entry)
+
+    def test_corpus_input_takes_no_from_output(self):
+        with pytest.raises(TypeError):
+            CorpusInput(from_output="x")
+
+    def test_rejects_a_run_input_with_from_output(self):
+        class ReadsOutput(RunInput):
+            from_output = "x"
+
+            def read(self, entry):
+                return None
+
+        class Source:
+            inputs = ("y",)
+            outputs = ("x",)
+            input_specs = ReadsOutput()
+
+        with pytest.raises(ValueError, match="run input.*can't use from_output"):
+            parse_annotator_input_specs(Source())
+
+    def test_rejects_a_bare_input_spec(self):
+        class Source:
+            inputs = ("a",)
+            input_specs = InputSpec()
+
+        with pytest.raises(TypeError, match="neither a UnitInput nor a RunInput"):
+            parse_annotator_input_specs(Source())
+
+    def test_producer_input_specs_default_to_corpus(self):
+        class Source:
+            inputs = ("a",)
+
+        specs = parse_producer_input_specs(Source())
+
+        assert isinstance(specs["a"], CorpusInput)
+
+
+class TestSourceDispatch:
+    def test_rejects_a_source_with_both_methods(self, topic_store):
+        class Both:
+            inputs = ()
+            outputs = ("x",)
+
+            def annotate(self, unit):
+                return {"x": 1}
+
+            def produce(self):
+                return {"x": 1}
+
+        with pytest.raises(TypeError, match="both"):
+            Executor(topic_store).run(Both())
+
+    def test_rejects_a_source_with_neither_method(self, topic_store):
+        class Neither:
+            inputs = ()
+            outputs = ("x",)
+
+        with pytest.raises(TypeError, match="neither"):
+            Executor(topic_store).run(Neither())
+
+    def test_rejects_an_unsupported_execution_mode(self, topic_store):
+        class Threaded:
+            inputs = ()
+            outputs = ("x",)
+            execution_mode = "threaded"
+
+            def produce(self):
+                return {"x": 1}
+
+        with pytest.raises(ValueError, match="unsupported execution mode"):
+            Executor(topic_store).run(Threaded())
+
+    def test_async_only_annotator_is_told_to_set_the_mode(self, topic_store):
+        class AsyncOnly:
+            inputs = ("topic",)
+            outputs = ("x",)
+
+            async def aannotate(self, unit, topic):
+                return {"x": 1}
+
+        with pytest.raises(TypeError, match="set execution_mode = 'async'"):
+            Executor(topic_store).run(AsyncOnly())
+
+    def test_async_producer_needs_aproduce(self, topic_store):
+        class SyncMethodOnly:
+            inputs = ()
+            outputs = ("x",)
+            execution_mode = "async"
+
+            def produce(self):
+                return {"x": 1}
+
+        with pytest.raises(TypeError, match="no aproduce.*set execution_mode = 'sync'"):
+            Executor(topic_store).run(SyncMethodOnly())
+
+    def test_execution_mode_chooses_between_sync_and_async_methods(self, topic_store):
+        class Dual:
+            inputs = ("topic",)
+            outputs = ("via",)
+
+            def __init__(self, mode):
+                self.execution_mode = mode
+
+            def annotate(self, unit, topic):
+                return {"via": "sync"}
+
+            async def aannotate(self, unit, topic):
+                return {"via": "async"}
+
+        Executor(topic_store).run(Dual("sync"))
+        assert topic_store.via[NodeId(0, 0)] == "sync"
+
+        Executor(topic_store).run(Dual("async"))
+        assert topic_store.via[NodeId(0, 0)] == "async"
+
+
+def test_executor_rejects_duplicate_outputs(topic_store):
+    class Twice:
+        inputs = ("topic",)
+        outputs = ("x", "x")
+
+        def annotate(self, unit, topic):
+            return {"x": 1}
+
+    with pytest.raises(ValueError, match=r"outputs has duplicate names: \['x'\]"):
+        Executor(topic_store).run(Twice())
+    assert "x" not in topic_store
+
+
+class TestExecutorWithProducers:
+    class VocabSize:
+        inputs = ("vocab",)
+        outputs = ("vocab_size",)
+
+        def produce(self, vocab):
+            return {"vocab_size": len(vocab)}
+
+    class Constants:
+        inputs = ()
+        outputs = ("x", "y")
+
+        def produce(self):
+            return {"x": 1, "y": 2}
+
+    class CombinesInputs:
+        inputs = ("vocab", "topic")
+        outputs = ("summary",)
+        input_specs = {"vocab": "corpus", "topic": _AllValues()}
+
+        def produce(self, vocab, topic):
+            return {"summary": (len(vocab), len(topic))}
+
+    class Boom:
+        inputs = ("vocab",)
+        outputs = ("vocab_size",)
+
+        def produce(self, vocab):
+            raise RuntimeError("boom")
+
+    class WrongKeys:
+        inputs = ()
+        outputs = ("x", "y")
+
+        def produce(self):
+            return {"x": 1}
+
+    class OptionalInput:
+        inputs = ()
+        optional_inputs = ("maybe",)
+        outputs = ("got",)
+
+        def produce(self, maybe=None):
+            return {"got": maybe}
+
+    class AsyncVocabSize:
+        inputs = ("vocab",)
+        outputs = ("vocab_size",)
+        execution_mode = "async"
+
+        async def aproduce(self, vocab):
+            return {"vocab_size": len(vocab)}
+
+    class ReadsNodeInput:
+        inputs = ("topic",)
+        outputs = ("x",)
+        input_specs = "node"
+
+        def produce(self, topic):
+            return {"x": topic}
+
+    class RewritesVocab:
+        inputs = ("vocab",)
+        outputs = ("vocab",)
+
+        def produce(self, vocab):
+            return {"vocab": vocab}
+
+    class DeclaresOutputSpec:
+        inputs = ()
+        outputs = ("x",)
+        output_spec = "node"
+
+        def produce(self):
+            return {"x": 1}
+
+    class StaleContract:
+        inputs = ()
+        outputs = ("x",)
+        algorithm_type = "corpus"
+
+        def produce(self):
+            return {"x": 1}
+
+    @pytest.fixture
+    def store(self, topic_store):
+        topic_store.add(CorpusEntry("vocab", ["a", "b"]))
+        return topic_store
+
+    def test_writes_a_corpus_entry(self, store):
+        assert Executor(store).run(self.VocabSize()) == {}
+        assert store.vocab_size.kind == "corpus"
+        assert store.vocab_size.value == 2
+
+    def test_writes_every_output(self, store):
+        assert Executor(store).run(self.Constants()) == {}
+        assert (store.x.value, store.y.value) == (1, 2)
+
+    def test_combines_corpus_and_annotation_run_inputs(self, store):
+        assert Executor(store).run(self.CombinesInputs()) == {}
+        assert store.summary.value == (2, 12)
+
+    def test_output_names_rewire_outputs(self, store):
+        Executor(store).run(self.VocabSize(), output_names={"vocab_size": "n"})
+        assert store.n.value == 2
+        assert "vocab_size" not in store
+
+    def test_input_names_rewire_inputs(self, store):
+        store.add(CorpusEntry("other", [1, 2, 3]))
+        Executor(store).run(self.VocabSize(), input_names={"vocab": "other"})
+        assert store.vocab_size.value == 3
+
+    def test_failure_marks_every_output_failed(self, store):
+        failures = Executor(store).run(self.Boom())
+
+        assert failures == {"vocab_size": "RuntimeError: boom"}
+        assert store.vocab_size.state is EntryState.FAILED
+        assert store.vocab_size.failure_reason == "RuntimeError: boom"
+
+    def test_unavailable_required_input_raises_and_writes_nothing(self, store):
+        store.add(CorpusEntry("empty"))
+
+        with pytest.raises(InputNotAvailable) as raised:
+            Executor(store).run(self.VocabSize(), input_names={"vocab": "empty"})
+
+        assert raised.value.input == "vocab"
+        assert raised.value.entry == "empty"
+        assert raised.value.state is EntryState.EMPTY
+        assert "vocab_size" not in store
+
+    def test_required_input_missing_from_the_store_raises(self, store):
+        with pytest.raises(KeyError, match="nowhere"):
+            Executor(store).run(self.VocabSize(), input_names={"vocab": "nowhere"})
+
+    def test_optional_input_missing_from_the_store_is_omitted(self, store):
+        assert Executor(store).run(self.OptionalInput()) == {}
+        assert store.got.value is None
+
+    def test_unavailable_optional_input_is_omitted(self, store):
+        store.add(CorpusEntry("empty"))
+
+        assert (
+            Executor(store).run(self.OptionalInput(), input_names={"maybe": "empty"})
+            == {}
+        )
+        assert store.got.value is None
+
+    def test_wrong_keys_raise(self, store):
+        with pytest.raises(ValueError, match="expected outputs"):
+            Executor(store).run(self.WrongKeys())
+        assert store.x.state is EntryState.EMPTY
+        assert store.y.state is EntryState.EMPTY
+
+    def test_async_producer_through_run(self, store):
+        assert Executor(store).run(self.AsyncVocabSize()) == {}
+        assert store.vocab_size.value == 2
+
+    @pytest.mark.asyncio
+    async def test_async_producer_through_arun(self, store):
+        assert await Executor(store).arun(self.AsyncVocabSize()) == {}
+        assert store.vocab_size.value == 2
+
+    def test_rejects_nodes(self, store):
+        with pytest.raises(ValueError, match="takes no nodes"):
+            Executor(store).run(self.VocabSize(), nodes=[NodeId(0, 0)])
+
+    def test_rejects_unit_inputs(self, store):
+        with pytest.raises(TypeError, match="input spec 'node'.*only take run inputs"):
+            Executor(store).run(self.ReadsNodeInput())
+
+    def test_rejects_rewriting_an_input(self, store):
+        with pytest.raises(ValueError, match="which this run also writes"):
+            Executor(store).run(self.RewritesVocab())
+        assert store.vocab.value == ["a", "b"]
+
+    def test_rejects_output_spec(self, store):
+        with pytest.raises(TypeError, match="declares output_spec"):
+            Executor(store).run(self.DeclaresOutputSpec())
+
+    def test_rejects_replaced_contract_fields(self, store):
+        with pytest.raises(TypeError, match="replaced by input_specs"):
+            Executor(store).run(self.StaleContract())
+
+    def test_mismatch_error_names_the_default_spec(self, store):
+        with pytest.raises(
+            TypeError,
+            match=r"an annotation, but its input spec is 'corpus' \(the default\)"
+            r".*use a run input that reads annotations",
+        ):
+            Executor(store).run(self.VocabSize(), input_names={"vocab": "topic"})
+
+    def test_rejects_writing_an_annotation(self, store):
+        with pytest.raises(TypeError, match="is an annotation, but producers write"):
+            Executor(store).run(self.VocabSize(), output_names={"vocab_size": "topic"})
+
+
+class TestAnnotatorsWithRunInputs:
+    class TagWithVocabSize:
+        inputs = ("topic", "vocab_size")
+        outputs = ("tagged",)
+        input_specs = {"topic": "node", "vocab_size": "corpus"}
+
+        def __init__(self):
+            self.calls = 0
+
+        def annotate(self, unit, topic, vocab_size):
+            self.calls += 1
+            return {"tagged": f"{topic}:{vocab_size}"}
+
+    class AsyncTagWithVocabSize:
+        inputs = ("topic", "vocab_size")
+        outputs = ("tagged",)
+        input_specs = {"topic": "node", "vocab_size": "corpus"}
+        execution_mode = "async"
+
+        async def aannotate(self, unit, topic, vocab_size):
+            return {"tagged": f"{topic}:{vocab_size}"}
+
+    class OptionalVocabSize:
+        inputs = ("topic",)
+        optional_inputs = ("vocab_size",)
+        outputs = ("tagged",)
+        input_specs = {"topic": "node", "vocab_size": "corpus"}
+
+        def annotate(self, unit, topic, vocab_size="none"):
+            return {"tagged": f"{topic}:{vocab_size}"}
+
+    class LayerAndVocabSizes:
+        inputs = ("topic", "vocab")
+        outputs = ("sizes",)
+        input_specs = {"topic": LayerInput(), "vocab": "corpus"}
+        output_spec = "multinode"
+
+        def annotate(self, unit, topic, vocab):
+            return {"sizes": {node: (len(unit), len(vocab)) for node in unit}}
+
+    class CountsAllTopics:
+        inputs = ("topic",)
+        outputs = ("n_topics",)
+        input_specs = _AllValues()
+
+        def annotate(self, unit, topic):
+            return {"n_topics": len(topic)}
+
+    class ReadsCorpusByDefault:
+        inputs = ("vocab",)
+        outputs = ("x",)
+
+        def annotate(self, unit, vocab):
+            return {"x": 1}
+
+    class CorpusSpecReadsAnnotation:
+        inputs = ("topic",)
+        outputs = ("x",)
+        input_specs = "corpus"
+
+        def annotate(self, unit, topic):
+            return {"x": 1}
+
+    class WritesCorpusName:
+        inputs = ()
+        outputs = ("vocab",)
+
+        def annotate(self, unit):
+            return {"vocab": 1}
+
+    @pytest.fixture
+    def store(self, topic_store):
+        topic_store.add(CorpusEntry("vocab", ["a", "b"]))
+        topic_store.add(CorpusEntry("vocab_size", 2))
+        return topic_store
+
+    def test_producer_then_annotator(self, topic_store):
+        topic_store.add(CorpusEntry("vocab", ["a", "b"]))
+        executor = Executor(topic_store)
+
+        assert executor.run(TestExecutorWithProducers.VocabSize()) == {}
+        assert executor.run(self.TagWithVocabSize()) == {}
+        assert topic_store.tagged[NodeId(1, 2)] == "T1-2:2"
+
+    def test_run_input_alongside_a_layer_input(self, store):
+        assert Executor(store).run(self.LayerAndVocabSizes()) == {}
+        assert store.sizes[NodeId(0, 0)] == (8, 2)
+        assert store.sizes[NodeId(1, 0)] == (4, 2)
+
+    def test_run_input_is_read_once(self, store):
+        counting = _CountingCorpusInput()
+
+        class Tag:
+            inputs = ("topic", "vocab_size")
+            outputs = ("tagged",)
+            input_specs = {"topic": "node", "vocab_size": counting}
+
+            def annotate(self, unit, topic, vocab_size):
+                return {"tagged": topic}
+
+        assert Executor(store).run(Tag()) == {}
+        assert counting.reads == 1
+
+    def test_run_input_under_concurrency(self, store):
+        executor = Executor(store, Runner(max_concurrency=4))
+
+        assert executor.run(self.TagWithVocabSize()) == {}
+        assert all(v.endswith(":2") for v in store.tagged.values())
+
+    def test_async_annotator_with_mixed_inputs(self, store):
+        assert Executor(store).run(self.AsyncTagWithVocabSize()) == {}
+        assert store.tagged[NodeId(0, 0)] == "T0-0:2"
+
+    def test_unavailable_required_run_input_raises_without_annotating(
+        self, topic_store
+    ):
+        topic_store.add(CorpusEntry("vocab_size"))
+        annotator = self.TagWithVocabSize()
+
+        with pytest.raises(InputNotAvailable) as raised:
+            Executor(topic_store).run(annotator)
+
+        assert raised.value.input == "vocab_size"
+        assert raised.value.state is EntryState.EMPTY
+        assert annotator.calls == 0
+        assert "tagged" not in topic_store
+
+    def test_unavailable_optional_run_input_is_omitted(self, topic_store):
+        topic_store.add(CorpusEntry("vocab_size"))
+
+        assert Executor(topic_store).run(self.OptionalVocabSize()) == {}
+        assert topic_store.tagged[NodeId(0, 0)] == "T0-0:none"
+
+    def test_warns_when_an_explicitly_wired_optional_input_is_missing(self, store):
+        with pytest.warns(UserWarning, match="nowhere"):
+            Executor(store).run(
+                self.OptionalVocabSize(), input_names={"vocab_size": "nowhere"}
+            )
+
+    def test_run_input_reads_the_whole_entry_whatever_the_selection(self, store):
+        assert Executor(store).run(self.CountsAllTopics(), nodes=[NodeId(0, 0)]) == {}
+        assert store.n_topics[NodeId(0, 0)] == 12
+        assert NodeId(0, 1) not in store.n_topics
+
+    def test_mismatch_error_names_the_default_spec_and_suggests_a_fix(self, store):
+        with pytest.raises(
+            TypeError,
+            match=r"a corpus entry, but its input spec is 'node' \(the default\)"
+            r".*\{'vocab': 'corpus'\}",
+        ):
+            Executor(store).run(self.ReadsCorpusByDefault())
+        assert "x" not in store
+
+    def test_corpus_spec_rejects_an_annotation(self, store):
+        with pytest.raises(
+            TypeError, match="an annotation, but its input spec is 'corpus'"
+        ):
+            Executor(store).run(self.CorpusSpecReadsAnnotation())
+
+    def test_annotator_cannot_write_a_corpus_entry(self, store):
+        with pytest.raises(TypeError, match="is a corpus entry, but annotators write"):
+            Executor(store).run(self.WritesCorpusName())
+        assert store.vocab.value == ["a", "b"]
+
+
+class _MustNotPrepare(DescendantsInput):
+    """Test-only spec that fails if it is prepared."""
+
+    def prepare(self, annotator, annotation, nodes):
+        raise AssertionError("an input reading this run's output was prepared")
+
+
+class CountDescendants:
+    """Counts each node and its descendants, reading its own output bottom-up."""
+
+    inputs = ("below",)
+    outputs = ("count",)
+    input_specs = DescendantsInput(from_output="count")
+    execution_strategy = LayerExecutionStrategy(Order.BOTTOM_UP)
+
+    def __init__(self, fail_on=()):
+        self.fail_on = set(fail_on)
+
+    def annotate(self, unit, below):
+        if unit in self.fail_on:
+            raise RuntimeError("boom")
+        return {"count": 1 + sum(below.values())}
+
+
+class LayerTotals:
+    """Groups by layer and reads its own output for each node's descendants."""
+
+    inputs = ("topic", "below")
+    outputs = ("total",)
+    input_specs = {
+        "topic": LayerInput(),
+        "below": GroupDescendantsInput(from_output="total"),
+    }
+    output_spec = "multinode"
+
+    def __init__(self, fail_layer=None, leave_out=None):
+        self.fail_layer = fail_layer
+        self.leave_out = leave_out
+
+    def annotate(self, unit, topic, below):
+        if unit[0].layer == self.fail_layer:
+            raise RuntimeError("boom")
+        return {
+            "total": {
+                node: 1 + sum(below[node].values())
+                for node in unit
+                if node != self.leave_out
+            }
+        }
+
+
+class TestReadingThisRunsOutputs:
+    def test_rejects_reading_an_entry_the_run_writes(self, topic_store):
+        class RewritesTopic:
+            inputs = ("topic",)
+            outputs = ("topic",)
+
+            def annotate(self, unit, topic):
+                return {"topic": topic}
+
+        with pytest.raises(ValueError, match="which this run also writes"):
+            Executor(topic_store).run(RewritesTopic())
+
+    def test_rejects_rewriting_an_optional_input(self, topic_store):
+        class RewritesTopic:
+            inputs = ()
+            optional_inputs = ("topic",)
+            outputs = ("topic",)
+
+            def annotate(self, unit, **kwargs):
+                return {"topic": "x"}
+
+        with pytest.raises(ValueError, match="which this run also writes"):
+            Executor(topic_store).run(RewritesTopic())
+
+    def test_allows_reading_this_runs_output_with_from_output(self, topic_store):
+        assert Executor(topic_store).run(CountDescendants()) == {}
+        assert topic_store.count[NodeId(1, 2)] == 4
+
+    def test_inputs_reading_this_runs_outputs_are_not_prepared(self, topic_store):
+        class Counts(CountDescendants):
+            input_specs = _MustNotPrepare(from_output="count")
+
+        assert Executor(topic_store).run(Counts()) == {}
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            LayerInput(from_output="x"),
+            MultiNodeInput(groups="g", from_output="x"),
+            PrepareMethodNodeInput(method="m", from_output="x"),
+        ],
+        ids=lambda spec: type(spec).__name__,
+    )
+    def test_rejects_preparing_or_grouping_from_this_runs_output(
+        self, topic_store, spec
+    ):
+        class Source:
+            inputs = ("y",)
+            outputs = ("x",)
+            input_specs = spec
+            output_spec = "multinode"
+
+            def annotate(self, unit, y):
+                return {"x": {}}
+
+        with pytest.raises(ValueError, match="which this run also writes"):
+            Executor(topic_store).run(Source())
+        assert "x" not in topic_store
+
+    def test_rejected_preparation_leaves_no_outputs(self, topic_store):
+        class WholeLayers:
+            inputs = ("topic",)
+            outputs = ("sizes",)
+            input_specs = LayerInput(require_complete=True)
+            output_spec = "multinode"
+
+            def annotate(self, unit, topic):
+                return {"sizes": {node: 1 for node in unit}}
+
+        with pytest.raises(ValueError, match="only partly selected"):
+            Executor(topic_store).run(WholeLayers(), nodes=[NodeId(0, 0)])
+        assert "sizes" not in topic_store
+
+    def test_failed_node_keeps_its_previous_value(self, topic_store):
+        executor = Executor(topic_store)
+        executor.run(CountDescendants())
+
+        failures = executor.run(CountDescendants(fail_on={NodeId(1, 2)}))
+
+        assert list(failures) == [NodeId(1, 2)]
+        assert topic_store.count[NodeId(1, 2)] == 4
+
+    def test_failed_node_without_a_previous_value_is_marked_failed(self, topic_store):
+        executor = Executor(topic_store)
+        executor.run(CountDescendants(), nodes=topic_store.tree.layer(0))
+
+        executor.run(CountDescendants(fail_on={NodeId(1, 2)}))
+
+        assert topic_store.count.states[NodeId(1, 2)] is EntryState.FAILED
+
+    def test_failed_group_keeps_its_previous_values(self, topic_store):
+        executor = Executor(topic_store)
+        executor.run(LayerTotals())
+
+        failures = executor.run(LayerTotals(fail_layer=1))
+
+        assert list(failures) == [tuple(topic_store.tree.layer(1))]
+        assert topic_store.total[NodeId(1, 2)] == 4
+
+    def test_node_left_out_keeps_its_previous_value(self, topic_store):
+        executor = Executor(topic_store)
+        executor.run(LayerTotals())
+
+        failures = executor.run(LayerTotals(leave_out=NodeId(0, 3)))
+
+        assert failures == {NodeId(0, 3): "'total': no value returned"}
+        assert topic_store.total[NodeId(0, 3)] == 1
+
+    def test_custom_spec_declares_whether_it_reads_unit_nodes(self, topic_store):
+        @dataclass(frozen=True)
+        class Below(UnitInput):
+            source: Optional[str] = None
+            from_output: Optional[str] = None
+
+            def gather(self, annotation, unit, prepared):
+                return annotation.computed(nodes=topic_store.tree.descendants(unit))
+
+        @dataclass(frozen=True)
+        class OptedIn(Below):
+            can_read_run_outputs = True
+
+        def counter(spec):
+            class Counts:
+                inputs = ("below",)
+                outputs = ("count",)
+                input_specs = spec
+
+                def annotate(self, unit, below):
+                    return {"count": 1}
+
+            return Counts()
+
+        with pytest.raises(ValueError, match="can't read the run's outputs"):
+            Executor(topic_store).run(counter(Below(source="count")))
+        assert Executor(topic_store).run(counter(OptedIn(source="count"))) == {}
