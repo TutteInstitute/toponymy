@@ -12,12 +12,27 @@ import pytest
 from toponymy.llm_wrappers import (
     DEFAULT_CONNECTIVITY_JSON_SCHEMA,
     DEFAULT_CONNECTIVITY_PROMPT,
+    AnthropicNamer,
+    AsyncAnthropicNamer,
+    AsyncAzureAINamer,
+    AsyncCohereNamer,
+    AsyncGoogleGeminiNamer,
     AsyncLiteLLMNamer,
     AsyncLLMWrapper,
+    AsyncOllamaNamer,
+    AsyncOpenAINamer,
+    AsyncTogether,
+    AzureAINamer,
+    CohereNamer,
     FailFastLLMError,
+    GoogleGeminiNamer,
     InvalidLLMInputError,
     LiteLLMNamer,
     LLMWrapper,
+    OllamaNamer,
+    OpenAINamer,
+    ReplicateNamer,
+    TogetherNamer,
     _connectivity_probe_prompt,
 )
 from toponymy.prompt_construction import (
@@ -48,6 +63,40 @@ TOPIC_NAME_RESPONSE = json.dumps({"topic_name": "Machine Learning"})
 ALL_TOPIC_NAMES = [["Topic A", "Topic B"], ["Topic C", "Topic D"]]
 EXEMPLAR_TEXTS = [["Example text for Topic A"], ["Example text for Topic B"]]
 KEYPHRASES = [["keyphrase1", "keyphrase2"], ["keyphrase3", "keyphrase4"]]
+
+# Factories that leave both response_format options to detection.
+AUTODETECTING_FACTORIES = [
+    (OpenAINamer, {}),
+    (AsyncOpenAINamer, {}),
+    (AnthropicNamer, {}),
+    (AsyncAnthropicNamer, {}),
+    (AzureAINamer, {"model": "gpt-4o-mini", "endpoint": "https://example.invalid"}),
+    (
+        AsyncAzureAINamer,
+        {"model": "gpt-4o-mini", "endpoint": "https://example.invalid"},
+    ),
+    (GoogleGeminiNamer, {}),
+    (AsyncGoogleGeminiNamer, {}),
+    (TogetherNamer, {}),
+    (AsyncTogether, {}),
+    (OllamaNamer, {}),
+    (AsyncOllamaNamer, {}),
+]
+# Factories that turn JSON object output off.
+JSON_OBJECT_OFF_FACTORIES = [
+    (CohereNamer, {}),
+    (AsyncCohereNamer, {}),
+    (ReplicateNamer, {}),
+]
+ALL_FACTORIES = AUTODETECTING_FACTORIES + JSON_OBJECT_OFF_FACTORIES
+
+IGNORE_DEPRECATED_FACTORIES = pytest.mark.filterwarnings(
+    "ignore:.* is deprecated:FutureWarning"
+)
+
+
+def factory_ids(factories):
+    return [factory.__name__ for factory, _ in factories]
 
 
 def prompt_with_schema(label="test"):
@@ -567,3 +616,69 @@ def test_connectivity_probe_prompt_uses_the_rendering_asked_for():
         "user": "hello",
         "json_schema": None,
     }
+
+
+# The provider factories
+
+
+@IGNORE_DEPRECATED_FACTORIES
+@pytest.mark.parametrize(
+    "factory, kwargs",
+    AUTODETECTING_FACTORIES,
+    ids=factory_ids(AUTODETECTING_FACTORIES),
+)
+def test_factory_leaves_the_response_format_to_detection(factory, kwargs):
+    namer = factory(api_key="dummy", **kwargs)
+
+    assert namer.use_json_object is None
+    assert namer.use_json_schema is None
+
+
+@IGNORE_DEPRECATED_FACTORIES
+@pytest.mark.parametrize(
+    "factory, kwargs",
+    JSON_OBJECT_OFF_FACTORIES,
+    ids=factory_ids(JSON_OBJECT_OFF_FACTORIES),
+)
+def test_factory_without_json_object_sends_a_schema_only_when_asked(factory, kwargs):
+    namer = factory(api_key="dummy", **kwargs)
+
+    assert namer.use_json_object is False
+    assert namer.use_json_schema is None
+    assert namer.supports_json_schema is False
+    assert resolved_response_format(namer, prompt_with_schema()) is None
+
+    namer = factory(api_key="dummy", use_json_schema=True, **kwargs)
+
+    assert namer.supports_json_schema is True
+    assert resolved_response_format(namer, prompt_with_schema())["type"] == (
+        "json_schema"
+    )
+
+
+@IGNORE_DEPRECATED_FACTORIES
+@pytest.mark.parametrize(
+    "factory, kwargs", ALL_FACTORIES, ids=factory_ids(ALL_FACTORIES)
+)
+@pytest.mark.parametrize("use_json_schema", [True, False])
+def test_factory_passes_use_json_schema_through(factory, kwargs, use_json_schema):
+    namer = factory(api_key="dummy", use_json_schema=use_json_schema, **kwargs)
+
+    assert namer.use_json_schema is use_json_schema
+
+
+@IGNORE_DEPRECATED_FACTORIES
+@pytest.mark.parametrize(
+    "factory, kwargs",
+    AUTODETECTING_FACTORIES[:8],
+    ids=factory_ids(AUTODETECTING_FACTORIES[:8]),
+)
+@pytest.mark.parametrize("use_json_object", [True, False])
+def test_factory_that_used_to_force_json_object_takes_it_as_an_option(
+    factory, kwargs, use_json_object
+):
+    """Setting it gets back what the factory sent before prompts carried schemas."""
+    namer = factory(api_key="dummy", use_json_object=use_json_object, **kwargs)
+
+    assert namer.use_json_object is use_json_object
+    assert namer.supports_json_schema is False
