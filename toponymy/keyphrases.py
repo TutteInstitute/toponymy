@@ -5,7 +5,7 @@ from sklearn.feature_extraction.text import CountVectorizer, ENGLISH_STOP_WORDS
 from joblib import Parallel, delayed, effective_n_jobs
 from functools import reduce
 from collections import Counter
-from toponymy.annotation import LayerInput
+from toponymy.annotation import LayerInput, CorpusInput
 from toponymy.utility_functions import diversify_max_alpha as diversify
 from toponymy.embedding_wrappers import TextEmbedderProtocol
 from vectorizers.transformers import InformationWeightTransformer
@@ -23,6 +23,16 @@ from tqdm.auto import tqdm
 Ngrammer = Callable[[str], List[str]]
 
 from typing import Union, overload, TypeVar, cast
+
+from warnings import warn
+
+_FIT_DEPRECATION = (
+    "KeyphraseBuilder.{method}() is deprecated and will be removed in a future "
+    "release. Use the builder as a producer instead. In a pipeline, run "
+    "executor.run(builder, input_names={{'objects': <corpus entry>}}) for the matrix"
+    " and keyphrase list, and then executor.run(KeyphraseVectorProducer(embedding_model))"
+    " for the vectors."
+)
 
 
 # Define a protocol for objects that behave like Tokenizers
@@ -380,6 +390,19 @@ class KeyphraseBuilder:
     objects are already short texts. For other kinds of topic modeling you may
     need to provide a function that converts objects to text.
 
+    It is also a producer: it reads the corpus and writes the keyphrase
+    vocabulary and count matrix to the store.
+
+    - inputs: ``objects``, the corpus, in the order the clusterer was fitted
+      on. Wire it to the store entry holding the corpus, e.g.
+      ``input_names={"objects": "object_texts"}``. ``object_to_text`` is
+      applied first, as in ``fit``.
+    - outputs: ``object_x_keyphrase_matrix`` must have one row for
+        each object of the corpus, in the order the clusterer was fitted on and ``keyphrase_list``.
+
+    Producing doesn't embed the keyphrases, and doesn't set the fitted
+    attributes; ``embedder`` is only used by the legacy ``fit``.
+
     Parameters
     ----------
     object_to_text : Optional[Callable[[Any], str]], optional
@@ -423,7 +446,17 @@ class KeyphraseBuilder:
     keyphrase_list_ : List[str]
         A list of keyphrases in the same order as columns in object_x_keyphrase_matrix.
 
+    Outputs
+    -------
+    Its ``object_x_keyphrase_matrix_`` must have one row for
+        each object of the corpus, in the order the clusterer was fitted on.
     """
+
+    inputs = ("objects",)
+    outputs = (
+        "object_x_keyphrase_matrix",
+        "keyphrase_list",
+    )
 
     def __init__(
         self,
@@ -446,33 +479,45 @@ class KeyphraseBuilder:
         self.min_occurrences = min_occurrences
         self.stop_words = stop_words
         self.n_jobs = n_jobs
+        if embedder is not None:
+            warn(
+                "KeyphraseBuilder(embedder=...) is deprecated: the builder will not continue to"
+                "embed keyphrases. Pass the embedding service to "
+                "KeyphraseVectorProducer(embedding_model) and use .produce instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
         self.embedder = embedder
 
         # Handle verbose parameters
         _, self.verbose = handle_verbose_params(verbose=verbose, default_verbose=False)
 
-    def fit(self, objects: List[Any]):
+    def produce(self, *, objects):
         if self.object_to_text is None:
             object_texts = objects
         else:
             object_texts = [self.object_to_text(obj) for obj in objects]
-
         if self.verbose:
             print("Building keyphrase matrix ... ")
 
-        self.object_x_keyphrase_matrix_, self.keyphrase_list_ = (
-            build_object_x_keyphrase_matrix(
-                object_texts,
-                ngram_range=self.ngram_range,
-                tokenizer=self.tokenizer,
-                token_pattern=self.token_pattern,
-                max_features=self.max_features,
-                min_occurrences=self.min_occurrences,
-                stop_words=self.stop_words,
-                n_jobs=self.n_jobs,
-                verbose=self.verbose,
-            )
+        matrix, keyphrases = build_object_x_keyphrase_matrix(
+            object_texts,
+            ngram_range=self.ngram_range,
+            tokenizer=self.tokenizer,
+            token_pattern=self.token_pattern,
+            max_features=self.max_features,
+            min_occurrences=self.min_occurrences,
+            stop_words=self.stop_words,
+            n_jobs=self.n_jobs,
+            verbose=self.verbose,
         )
+        return {"object_x_keyphrase_matrix": matrix, "keyphrase_list": keyphrases}
+
+    def fit(self, objects: List[Any]):
+        warn(_FIT_DEPRECATION.format(method="fit"), FutureWarning, stacklevel=2)
+        outputs = self.produce(objects=objects)
+        self.object_x_keyphrase_matrix_ = outputs["object_x_keyphrase_matrix"]
+        self.keyphrase_list_ = outputs["keyphrase_list"]
 
         if self.embedder is not None:
             if self.verbose:
@@ -493,12 +538,51 @@ class KeyphraseBuilder:
         """
         Fits the KeyphraseBuilder to the objects and returns the object x keyphrase matrix, keyphrase list, and keyphrase vectors.
         """
+        warn(
+            _FIT_DEPRECATION.format(method="fit_transform"), FutureWarning, stacklevel=2
+        )
         self.fit(objects)
         return (
             self.object_x_keyphrase_matrix_,
             self.keyphrase_list_,
             self.keyphrase_vectors_,
         )
+
+
+class KeyphraseVectorProducer:
+    """Embed the keyphrase vocabulary.
+
+    - inputs: ``keyphrase_list``.
+    - outputs: ``keyphrase_vectors``, one row per keyphrase, in list order.
+
+    Parameters
+    ----------
+    embedding_model : TextEmbedderProtocol
+        The embedding service.
+    verbose : bool, optional
+        Whether to show progress bars and verbose output. If True, shows all output. If False, suppresses all output.
+    """
+
+    inputs = ("keyphrase_list",)
+    outputs = ("keyphrase_vectors",)
+
+    def __init__(self, embedding_model, verbose=False):
+        self.embedding_model = embedding_model
+        self.verbose = verbose
+
+    def produce(self, *, keyphrase_list):
+        if self.verbose:
+            print("Building keyphrase vectors ... ")
+
+        vectors = np.asarray(
+            self.embedding_model.encode(keyphrase_list, show_progress_bar=self.verbose)
+        )
+        if vectors.shape[0] != len(keyphrase_list):
+            raise ValueError(
+                f"got {vectors.shape[0]} keyphrase vectors for "
+                f"{len(keyphrase_list)} keyphrases"
+            )
+        return {"keyphrase_vectors": vectors}
 
 
 @numba.njit(cache=True)
@@ -691,29 +775,6 @@ def information_weighted_keyphrases(
     return result
 
 
-def _fitted_keyphrase_data(builder, embedding_model):
-    fitted = ("object_x_keyphrase_matrix_", "keyphrase_list_", "keyphrase_vectors_")
-    missing = [name for name in fitted if not hasattr(builder, name)]
-    if missing:
-        raise NotFittedError(
-            f"the keyphrase builder is missing {missing}; fit it first"
-        )
-    vectors = builder.keyphrase_vectors_
-    if vectors is None:
-        if embedding_model is None:
-            raise ValueError(
-                "the builder has no keyphrase vectors; give the builder an embedder or pass an embedding_model"
-            )
-        vectors = embedding_model.encode(
-            builder.keyphrase_list_, show_progress_bar=False
-        )
-    return (
-        builder.object_x_keyphrase_matrix_,
-        builder.keyphrase_list_,
-        np.array(vectors),
-    )
-
-
 def _checked_object_count(matrix, cluster_object_indices):
     n_objects = matrix.shape[0]
     top = max(
@@ -751,12 +812,6 @@ class InformationWeightedKeyphraseAnnotator:
 
     Parameters
     ----------
-    builder : KeyphraseBuilder
-        A fitted builder. Its ``object_x_keyphrase_matrix_`` must have one row for
-        each object of the corpus, in the order the clusterer was fitted on.
-    embedding_model : TextEmbedderProtocol, optional
-        Embeds keyphrases that have no vector, and all keyphrases if the builder
-        has no vectors.
     n_keyphrases : int, optional
         The number of keyphrases to select for each node, by default 16.
     prior_strength : float, optional
@@ -776,40 +831,34 @@ class InformationWeightedKeyphraseAnnotator:
         ``cluster_object_indices``.
     outputs : tuple of str
         ``keyphrases``.
-    input_specs : LayerInput
-        The nodes of each layer are annotated together, one layer at a time.
-    output_spec : str
-        ``"multinode"``: the result for a layer is one list of keyphrases for each
-        of its nodes.
-
-    Raises
-    ------
-    sklearn.exceptions.NotFittedError
-        If ``builder`` has not been fitted.
-    ValueError
-        If the builder has no keyphrase vectors and there is no ``embedding_model``.
 
     Notes
     -----
-    The matrix, keyphrase list and keyphrase vectors are read from ``builder`` once,
-    when the annotator is made, so fitting the builder again does not change it. The
-    matrix and keyphrase list are shared with ``builder``, so changing them in place
-    does. The vectors are copied because keyphrases without a vector are embedded and
-    stored in them as they are met, and the builder's own vectors are left alone.
+    ``keyphrase_vectors`` must have a vector for every keyphrase. The selection
+    function writes into the vectors it is given, so it gets a copy and the stored
+    entry is left unchanged.
 
     A run must select whole layers, since each node is weighted against the rest of
     its layer; selecting part of a layer raises ``ValueError``.
     """
 
-    inputs = ("cluster_object_indices",)
+    inputs = (
+        "object_x_keyphrase_matrix",
+        "keyphrase_list",
+        "keyphrase_vectors",
+        "cluster_object_indices",
+    )
     outputs = ("keyphrases",)
-    input_specs = LayerInput(require_complete=True)
+    input_specs = {
+        "object_x_keyphrase_matrix": CorpusInput(),
+        "keyphrase_list": CorpusInput(),
+        "keyphrase_vectors": CorpusInput(),
+        "cluster_object_indices": LayerInput(require_complete=True),
+    }
     output_spec = "multinode"
 
     def __init__(
         self,
-        builder,
-        embedding_model: Optional[TextEmbedderProtocol] = None,
         n_keyphrases: int = 16,
         prior_strength: float = 0.1,
         weight_power: float = 2.0,
@@ -817,12 +866,6 @@ class InformationWeightedKeyphraseAnnotator:
         min_alpha: float = 0.5,
         alpha_tolerance: float = 0.1,
     ):
-        (
-            self.object_x_keyphrase_matrix,
-            self.keyphrase_list,
-            self.keyphrase_vectors,
-        ) = _fitted_keyphrase_data(builder, embedding_model)
-        self.embedding_model = embedding_model
         self.n_keyphrases = n_keyphrases
         self.prior_strength = prior_strength
         self.weight_power = weight_power
@@ -830,7 +873,15 @@ class InformationWeightedKeyphraseAnnotator:
         self.min_alpha = min_alpha
         self.alpha_tolerance = alpha_tolerance
 
-    def annotate(self, layer_nodes, *, cluster_object_indices):
+    def annotate(
+        self,
+        layer_nodes,
+        *,
+        object_x_keyphrase_matrix,
+        keyphrase_list,
+        keyphrase_vectors,
+        cluster_object_indices,
+    ):
         """Select keyphrases for the nodes of one layer.
 
         Parameters
@@ -852,7 +903,7 @@ class InformationWeightedKeyphraseAnnotator:
             fewer than two nodes of the layer have objects.
         """
         n_objects = _checked_object_count(
-            self.object_x_keyphrase_matrix, cluster_object_indices
+            object_x_keyphrase_matrix, cluster_object_indices
         )
         n_present = sum(1 for ix in cluster_object_indices.values() if len(ix))
         if n_present < 2:
@@ -864,10 +915,10 @@ class InformationWeightedKeyphraseAnnotator:
         labels = _cluster_labels(n_objects, cluster_object_indices)
         keyphrases = information_weighted_keyphrases(
             labels,
-            self.object_x_keyphrase_matrix,
-            self.keyphrase_list,
-            self.keyphrase_vectors,
-            self.embedding_model,
+            object_x_keyphrase_matrix,
+            keyphrase_list,
+            keyphrase_vectors,
+            None,
             n_keyphrases=self.n_keyphrases,
             prior_strength=self.prior_strength,
             weight_power=self.weight_power,
@@ -1017,12 +1068,6 @@ class CentralKeyphraseAnnotator:
 
     Parameters
     ----------
-    builder : KeyphraseBuilder
-        A fitted builder. Its ``object_x_keyphrase_matrix_`` must have one row for
-        each object of the corpus, in the order the clusterer was fitted on.
-    embedding_model : TextEmbedderProtocol, optional
-        Embeds keyphrases that have no vector, and all keyphrases if the builder
-        has no vectors.
     n_keyphrases : int, optional
         The number of keyphrases to select for each node, by default 16.
     diversify_alpha : float, optional
@@ -1031,61 +1076,51 @@ class CentralKeyphraseAnnotator:
     Attributes
     ----------
     inputs : tuple of str
-        ``cluster_object_indices``.
+        ``cluster_object_indices``, read for each layer, and the keyphrase corpus,
+        read once per run: ``object_x_keyphrase_matrix``, ``keyphrase_list`` and
+        ``keyphrase_vectors``, as written by ``KeyphraseBuilder`` and
+        ``KeyphraseVectorProducer``.
     outputs : tuple of str
         ``keyphrases``.
-    input_specs : LayerInput
-        The nodes of each layer are annotated together, one layer at a time.
-    output_spec : str
-        ``"multinode"``: the result for a layer is one list of keyphrases for each
-        of its nodes.
-
-    Raises
-    ------
-    sklearn.exceptions.NotFittedError
-        If ``builder`` has not been fitted.
-    ValueError
-        If the builder has no keyphrase vectors and there is no ``embedding_model``.
 
     Notes
     -----
-    The matrix, keyphrase list and keyphrase vectors are read from ``builder`` once,
-    when the annotator is made, so fitting the builder again does not change it. The
-    matrix and keyphrase list are shared with ``builder``, so changing them in place
-    does. The vectors are copied because keyphrases without a vector are embedded and
-    stored in them as they are met, and the builder's own vectors are left alone.
-
-    The mean of all keyphrase vectors includes the vectors embedded by earlier runs
-    of the annotator, so a layer annotated after the layers below it can differ from
-    the same layer annotated alone. Running the layers in order on a new annotator
-    matches ``central_keyphrases`` on the legacy layers.
-
     A run must select whole layers, since ``central_keyphrases`` takes the cluster
     labels of a whole layer; selecting part of a layer raises ``ValueError``.
     """
 
-    inputs = ("cluster_object_indices",)
+    inputs = (
+        "object_x_keyphrase_matrix",
+        "keyphrase_list",
+        "keyphrase_vectors",
+        "cluster_object_indices",
+    )
     outputs = ("keyphrases",)
-    input_specs = LayerInput(require_complete=True)
+    input_specs = {
+        "object_x_keyphrase_matrix": CorpusInput(),
+        "keyphrase_list": CorpusInput(),
+        "keyphrase_vectors": CorpusInput(),
+        "cluster_object_indices": LayerInput(require_complete=True),
+    }
     output_spec = "multinode"
 
     def __init__(
         self,
-        builder,
-        embedding_model: Optional[TextEmbedderProtocol] = None,
         n_keyphrases: int = 16,
         diversify_alpha: float = 1.0,
     ):
-        (
-            self.object_x_keyphrase_matrix,
-            self.keyphrase_list,
-            self.keyphrase_vectors,
-        ) = _fitted_keyphrase_data(builder, embedding_model)
-        self.embedding_model = embedding_model
         self.n_keyphrases = n_keyphrases
         self.diversify_alpha = diversify_alpha
 
-    def annotate(self, layer_nodes, *, cluster_object_indices):
+    def annotate(
+        self,
+        layer_nodes,
+        *,
+        object_x_keyphrase_matrix,
+        keyphrase_list,
+        keyphrase_vectors,
+        cluster_object_indices,
+    ):
         """Select keyphrases for the nodes of one layer.
 
         Parameters
@@ -1107,7 +1142,7 @@ class CentralKeyphraseAnnotator:
             a node of the layer has no objects.
         """
         n_objects = _checked_object_count(
-            self.object_x_keyphrase_matrix, cluster_object_indices
+            object_x_keyphrase_matrix, cluster_object_indices
         )
         empty = [node for node, ix in cluster_object_indices.items() if not len(ix)]
         if empty:
@@ -1116,10 +1151,10 @@ class CentralKeyphraseAnnotator:
         labels = _cluster_labels(n_objects, cluster_object_indices)
         keyphrases = central_keyphrases(
             labels,
-            self.object_x_keyphrase_matrix,
-            self.keyphrase_list,
-            self.keyphrase_vectors,
-            self.embedding_model,
+            object_x_keyphrase_matrix,
+            keyphrase_list,
+            keyphrase_vectors,
+            None,
             n_keyphrases=self.n_keyphrases,
             diversify_alpha=self.diversify_alpha,
             verbose=False,
@@ -1302,12 +1337,6 @@ class BM25KeyphraseAnnotator:
 
     Parameters
     ----------
-    builder : KeyphraseBuilder
-        A fitted builder. Its ``object_x_keyphrase_matrix_`` must have one row for
-        each object of the corpus, in the order the clusterer was fitted on.
-    embedding_model : TextEmbedderProtocol, optional
-        Embeds keyphrases that have no vector, and all keyphrases if the builder
-        has no vectors.
     n_keyphrases : int, optional
         The number of keyphrases to select for each node, by default 16.
     k1 : float, optional
@@ -1320,60 +1349,56 @@ class BM25KeyphraseAnnotator:
     Attributes
     ----------
     inputs : tuple of str
-        ``cluster_object_indices``.
+        ``cluster_object_indices``, read for each layer, and the keyphrase corpus,
+        read once per run: ``object_x_keyphrase_matrix``, ``keyphrase_list`` and
+        ``keyphrase_vectors``, as written by ``KeyphraseBuilder`` and
+        ``KeyphraseVectorProducer``.
     outputs : tuple of str
         ``keyphrases``.
-    input_specs : LayerInput
-        The nodes of each layer are annotated together, one layer at a time.
-    output_spec : str
-        ``"multinode"``: the result for a layer is one list of keyphrases for each
-        of its nodes.
-
-    Raises
-    ------
-    sklearn.exceptions.NotFittedError
-        If ``builder`` has not been fitted.
-    ValueError
-        If the builder has no keyphrase vectors and there is no ``embedding_model``.
 
     Notes
     -----
-    The matrix, keyphrase list and keyphrase vectors are read from ``builder`` once,
-    when the annotator is made, so fitting the builder again does not change it. The
-    matrix and keyphrase list are shared with ``builder``, so changing them in place
-    does. The vectors are copied because keyphrases without a vector are embedded and
-    stored in them as they are met, and the builder's own vectors are left alone.
-
     A run must select whole layers, since each node is scored against the rest of
     its layer; selecting part of a layer raises ``ValueError``.
     """
 
-    inputs = ("cluster_object_indices",)
+    inputs = (
+        "object_x_keyphrase_matrix",
+        "keyphrase_list",
+        "keyphrase_vectors",
+        "cluster_object_indices",
+    )
+
     outputs = ("keyphrases",)
-    input_specs = LayerInput(require_complete=True)
+    input_specs = {
+        "object_x_keyphrase_matrix": CorpusInput(),
+        "keyphrase_list": CorpusInput(),
+        "keyphrase_vectors": CorpusInput(),
+        "cluster_object_indices": LayerInput(require_complete=True),
+    }
     output_spec = "multinode"
 
     def __init__(
         self,
-        builder,
-        embedding_model: Optional[TextEmbedderProtocol] = None,
         n_keyphrases: int = 16,
         k1: float = 1.5,
         b: float = 0.75,
         diversify_alpha: float = 1.0,
     ):
-        (
-            self.object_x_keyphrase_matrix,
-            self.keyphrase_list,
-            self.keyphrase_vectors,
-        ) = _fitted_keyphrase_data(builder, embedding_model)
-        self.embedding_model = embedding_model
         self.n_keyphrases = n_keyphrases
         self.k1 = k1
         self.b = b
         self.diversify_alpha = diversify_alpha
 
-    def annotate(self, layer_nodes, *, cluster_object_indices):
+    def annotate(
+        self,
+        layer_nodes,
+        *,
+        object_x_keyphrase_matrix,
+        keyphrase_list,
+        keyphrase_vectors,
+        cluster_object_indices,
+    ):
         """Select keyphrases for the nodes of one layer.
 
         Parameters
@@ -1394,16 +1419,16 @@ class BM25KeyphraseAnnotator:
             If an object position is beyond the rows of the keyphrase matrix.
         """
         n_objects = _checked_object_count(
-            self.object_x_keyphrase_matrix, cluster_object_indices
+            object_x_keyphrase_matrix, cluster_object_indices
         )
 
         labels = _cluster_labels(n_objects, cluster_object_indices)
         keyphrases = bm25_keyphrases(
             labels,
-            self.object_x_keyphrase_matrix,
-            self.keyphrase_list,
-            self.keyphrase_vectors,
-            self.embedding_model,
+            object_x_keyphrase_matrix,
+            keyphrase_list,
+            keyphrase_vectors,
+            None,
             n_keyphrases=self.n_keyphrases,
             k1=self.k1,
             b=self.b,
@@ -1577,12 +1602,6 @@ class SubmodularKeyphraseAnnotator:
 
     Parameters
     ----------
-    builder : KeyphraseBuilder
-        A fitted builder. Its ``object_x_keyphrase_matrix_`` must have one row for
-        each object of the corpus, in the order the clusterer was fitted on.
-    embedding_model : TextEmbedderProtocol, optional
-        Embeds keyphrases that have no vector, and all keyphrases if the builder
-        has no vectors.
     n_keyphrases : int, optional
         The number of keyphrases to select for each node, by default 16.
     prior_strength : float, optional
@@ -1599,49 +1618,32 @@ class SubmodularKeyphraseAnnotator:
         ``cluster_object_indices``.
     outputs : tuple of str
         ``keyphrases``.
-    input_specs : LayerInput
-        The nodes of each layer are annotated together, one layer at a time.
-    output_spec : str
-        ``"multinode"``: the result for a layer is one list of keyphrases for each
-        of its nodes.
-
-    Raises
-    ------
-    sklearn.exceptions.NotFittedError
-        If ``builder`` has not been fitted.
-    ValueError
-        If ``submodular_function`` is not one of the three above, or if the builder
-        has no keyphrase vectors and there is no ``embedding_model``.
 
     Notes
     -----
-    The matrix, keyphrase list and keyphrase vectors are read from ``builder`` once,
-    when the annotator is made, so fitting the builder again does not change it. The
-    matrix and keyphrase list are shared with ``builder``, so changing them in place
-    does. The vectors are copied because keyphrases without a vector are embedded and
-    stored in them as they are met, and the builder's own vectors are left alone.
-
-    The candidate vectors are taken relative to the mean of all keyphrase vectors,
-    which includes the vectors embedded by earlier runs of the annotator, so a layer
-    annotated after the layers below it can differ from the same layer annotated
-    alone. Running every layer in order on a new annotator matches calling
-    ``submodular_selection_information_keyphrases`` on each layer in order with one
-    shared vector array, as ``Toponymy.fit`` does.
 
     A run must select whole layers, since each node is weighted against the rest of
     its layer; selecting part of a layer raises ``ValueError``.
     """
 
-    inputs = ("cluster_object_indices",)
+    inputs = (
+        "object_x_keyphrase_matrix",
+        "keyphrase_list",
+        "keyphrase_vectors",
+        "cluster_object_indices",
+    )
     outputs = ("keyphrases",)
-    input_specs = LayerInput(require_complete=True)
+    input_specs = {
+        "object_x_keyphrase_matrix": CorpusInput(),
+        "keyphrase_list": CorpusInput(),
+        "keyphrase_vectors": CorpusInput(),
+        "cluster_object_indices": LayerInput(require_complete=True),
+    }
     output_spec = "multinode"
     submodular_functions = ("saturated_coverage", "facility_location", "graph_cut")
 
     def __init__(
         self,
-        builder,
-        embedding_model: Optional[TextEmbedderProtocol] = None,
         n_keyphrases: int = 16,
         prior_strength: float = 0.01,
         weight_power: float = 2.0,
@@ -1652,18 +1654,21 @@ class SubmodularKeyphraseAnnotator:
                 f"unknown submodular_function {submodular_function!r}; use one of "
                 f"{self.submodular_functions}"
             )
-        (
-            self.object_x_keyphrase_matrix,
-            self.keyphrase_list,
-            self.keyphrase_vectors,
-        ) = _fitted_keyphrase_data(builder, embedding_model)
-        self.embedding_model = embedding_model
+
         self.n_keyphrases = n_keyphrases
         self.prior_strength = prior_strength
         self.weight_power = weight_power
         self.submodular_function = submodular_function
 
-    def annotate(self, layer_nodes, *, cluster_object_indices):
+    def annotate(
+        self,
+        layer_nodes,
+        *,
+        object_x_keyphrase_matrix,
+        keyphrase_list,
+        keyphrase_vectors,
+        cluster_object_indices,
+    ):
         """Select keyphrases for the nodes of one layer.
 
         Parameters
@@ -1684,16 +1689,16 @@ class SubmodularKeyphraseAnnotator:
             If an object position is beyond the rows of the keyphrase matrix.
         """
         n_objects = _checked_object_count(
-            self.object_x_keyphrase_matrix, cluster_object_indices
+            object_x_keyphrase_matrix, cluster_object_indices
         )
 
         labels = _cluster_labels(n_objects, cluster_object_indices)
         keyphrases = submodular_selection_information_keyphrases(
             labels,
-            self.object_x_keyphrase_matrix,
-            self.keyphrase_list,
-            self.keyphrase_vectors,
-            self.embedding_model,
+            object_x_keyphrase_matrix,
+            keyphrase_list,
+            keyphrase_vectors,
+            None,
             n_keyphrases=self.n_keyphrases,
             prior_strength=self.prior_strength,
             weight_power=self.weight_power,
