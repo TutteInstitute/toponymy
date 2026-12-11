@@ -776,9 +776,11 @@ class InformationWeightedKeyphraseAnnotator:
         ``cluster_object_indices``.
     outputs : tuple of str
         ``keyphrases``.
-    algorithm_type : dict
-        The nodes of each layer are annotated together, and the result for a layer
-        is one list of keyphrases for each of its nodes.
+    input_specs : LayerInput
+        The nodes of each layer are annotated together, one layer at a time.
+    output_spec : str
+        ``"multinode"``: the result for a layer is one list of keyphrases for each
+        of its nodes.
 
     Raises
     ------
@@ -801,9 +803,8 @@ class InformationWeightedKeyphraseAnnotator:
 
     inputs = ("cluster_object_indices",)
     outputs = ("keyphrases",)
-    algorithm_type = {
-        "cluster_object_indices": (LayerInput(require_complete=True), "multinode")
-    }
+    input_specs = LayerInput(require_complete=True)
+    output_spec = "multinode"
 
     def __init__(
         self,
@@ -1033,9 +1034,11 @@ class CentralKeyphraseAnnotator:
         ``cluster_object_indices``.
     outputs : tuple of str
         ``keyphrases``.
-    algorithm_type : dict
-        The nodes of each layer are annotated together, and the result for a layer
-        is one list of keyphrases for each of its nodes.
+    input_specs : LayerInput
+        The nodes of each layer are annotated together, one layer at a time.
+    output_spec : str
+        ``"multinode"``: the result for a layer is one list of keyphrases for each
+        of its nodes.
 
     Raises
     ------
@@ -1063,9 +1066,8 @@ class CentralKeyphraseAnnotator:
 
     inputs = ("cluster_object_indices",)
     outputs = ("keyphrases",)
-    algorithm_type = {
-        "cluster_object_indices": (LayerInput(require_complete=True), "multinode")
-    }
+    input_specs = LayerInput(require_complete=True)
+    output_spec = "multinode"
 
     def __init__(
         self,
@@ -1321,9 +1323,11 @@ class BM25KeyphraseAnnotator:
         ``cluster_object_indices``.
     outputs : tuple of str
         ``keyphrases``.
-    algorithm_type : dict
-        The nodes of each layer are annotated together, and the result for a layer
-        is one list of keyphrases for each of its nodes.
+    input_specs : LayerInput
+        The nodes of each layer are annotated together, one layer at a time.
+    output_spec : str
+        ``"multinode"``: the result for a layer is one list of keyphrases for each
+        of its nodes.
 
     Raises
     ------
@@ -1346,9 +1350,8 @@ class BM25KeyphraseAnnotator:
 
     inputs = ("cluster_object_indices",)
     outputs = ("keyphrases",)
-    algorithm_type = {
-        "cluster_object_indices": (LayerInput(require_complete=True), "multinode")
-    }
+    input_specs = LayerInput(require_complete=True)
+    output_spec = "multinode"
 
     def __init__(
         self,
@@ -1596,9 +1599,11 @@ class SubmodularKeyphraseAnnotator:
         ``cluster_object_indices``.
     outputs : tuple of str
         ``keyphrases``.
-    algorithm_type : dict
-        The nodes of each layer are annotated together, and the result for a layer
-        is one list of keyphrases for each of its nodes.
+    input_specs : LayerInput
+        The nodes of each layer are annotated together, one layer at a time.
+    output_spec : str
+        ``"multinode"``: the result for a layer is one list of keyphrases for each
+        of its nodes.
 
     Raises
     ------
@@ -1629,9 +1634,8 @@ class SubmodularKeyphraseAnnotator:
 
     inputs = ("cluster_object_indices",)
     outputs = ("keyphrases",)
-    algorithm_type = {
-        "cluster_object_indices": (LayerInput(require_complete=True), "multinode")
-    }
+    input_specs = LayerInput(require_complete=True)
+    output_spec = "multinode"
     submodular_functions = ("saturated_coverage", "facility_location", "graph_cut")
 
     def __init__(

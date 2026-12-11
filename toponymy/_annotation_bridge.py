@@ -3,7 +3,7 @@
 Remove once the prompt templates read from the annotation store.
 """
 
-from toponymy.annotation import Annotation, AnnotationState
+from toponymy.annotation import Annotation, EntryState
 from toponymy.cluster_layer import ClusterLayerText
 
 
@@ -15,7 +15,7 @@ def copy_layers_to_store(store, layers, name, attribute) -> None:
     for layer_id, layer in enumerate(layers):
         nodes = store.tree.layer(layer_id)
         for node, value in zip(nodes, getattr(layer, attribute), strict=True):
-            if annotation.states[node] is not AnnotationState.COMPUTED:
+            if annotation.states[node] is not EntryState.COMPUTED:
                 annotation[node] = value
 
 
@@ -75,7 +75,7 @@ def copy_topics_to_layers(store, layers) -> None:
                 [
                     (
                         annotation[node]
-                        if annotation.states[node] == AnnotationState.COMPUTED
+                        if annotation.states[node] == EntryState.COMPUTED
                         else ""
                     )
                     for node in store.tree.layer(layer_id)

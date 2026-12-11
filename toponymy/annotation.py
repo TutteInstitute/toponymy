@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic
 from abc import abstractmethod
 from types import MappingProxyType
 import asyncio
@@ -43,15 +43,13 @@ from toponymy._utils import run_async
 
 T = TypeVar("T")
 
-NODE_NODE = "node-node"
 _RESERVED = {
     "annotate",
     "inputs",
     "optional_inputs",
     "outputs",
-    "algorithm_type",
-    "algorithm_input_type",
-    "algorithm_output_type",
+    "input_specs",
+    "output_spec",
 }
 
 
@@ -101,7 +99,7 @@ def _check_clusterer_inputs(
     objects: Iterable[Any] | None,
     object_vectors: np.ndarray | None,
 ) -> tuple[AnnotationTree, list[np.ndarray], list[Any] | None, np.ndarray | None]:
-    """Validate the inputs of AnnotationStore.from_clusterer.
+    """Validate the inputs of Store.from_clusterer.
 
     Returns the tree, each layer's labels, and the objects and vectors as a list
     and a 2-D array (or None).
@@ -403,7 +401,7 @@ class AnnotationTree:
         return result
 
 
-class AnnotationState(Enum):
+class EntryState(Enum):
     EMPTY = "empty"
     COMPUTED = "computed"
     FAILED = "failed"
@@ -430,10 +428,11 @@ class BaseAnnotation(Mapping[NodeId, T]):
 
     name: str
     tree: AnnotationTree
+    kind = "annotation"
 
     @property
     @abstractmethod
-    def states(self) -> Mapping[NodeId, AnnotationState]:
+    def states(self) -> Mapping[NodeId, EntryState]:
         """The state of every node in the tree."""
 
     @abstractmethod
@@ -446,14 +445,12 @@ class BaseAnnotation(Mapping[NodeId, T]):
             node = self.tree.check(node)
         except (KeyError, TypeError):
             return False
-        return self.states[node] is AnnotationState.COMPUTED
+        return self.states[node] is EntryState.COMPUTED
 
     def __iter__(self) -> Iterator[NodeId]:
         """Iterate over computed nodes in tree order."""
         states = self.states
-        return (
-            node for node in self.tree.nodes if states[node] is AnnotationState.COMPUTED
-        )
+        return (node for node in self.tree.nodes if states[node] is EntryState.COMPUTED)
 
     def __len__(self) -> int:
         """Return the number of computed nodes."""
@@ -487,9 +484,7 @@ class BaseAnnotation(Mapping[NodeId, T]):
         states = self.states
         checked = (self.tree.check(node) for node in nodes)
         return {
-            node: self[node]
-            for node in checked
-            if states[node] is AnnotationState.COMPUTED
+            node: self[node] for node in checked if states[node] is EntryState.COMPUTED
         }
 
     def __repr__(self) -> str:
@@ -519,8 +514,8 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
         self.tree = tree
 
         self._values: dict[NodeId, T] = {}
-        self._states: dict[NodeId, AnnotationState] = {
-            node: AnnotationState.EMPTY for node in tree.nodes
+        self._states: dict[NodeId, EntryState] = {
+            node: EntryState.EMPTY for node in tree.nodes
         }
         self._states_view = MappingProxyType(self._states)
 
@@ -531,7 +526,7 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
     def __setitem__(self, node: NodeId, value: T) -> None:
         node = self.tree.check(node)
         self._values[node] = value
-        self._states[node] = AnnotationState.COMPUTED
+        self._states[node] = EntryState.COMPUTED
 
     def __delitem__(self, node: NodeId) -> None:
         """Delete a computed value and reset its state to EMPTY.
@@ -546,10 +541,10 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
             raise KeyError(node)
 
         del self._values[node]
-        self._states[node] = AnnotationState.EMPTY
+        self._states[node] = EntryState.EMPTY
 
     @property
-    def states(self) -> Mapping[NodeId, AnnotationState]:
+    def states(self) -> Mapping[NodeId, EntryState]:
         """A live, read-only view of the state of every node."""
         return self._states_view
 
@@ -557,13 +552,13 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
         """Discard any computed value and mark the node FAILED."""
         node = self.tree.check(node)
         self._values.pop(node, None)
-        self._states[node] = AnnotationState.FAILED
+        self._states[node] = EntryState.FAILED
 
     def reset(self, node: NodeId) -> None:
         """Discard any computed value and reset the node to EMPTY."""
         node = self.tree.check(node)
         self._values.pop(node, None)
-        self._states[node] = AnnotationState.EMPTY
+        self._states[node] = EntryState.EMPTY
 
     def computed(
         self,
@@ -598,9 +593,7 @@ class Annotation(BaseAnnotation[T], MutableMapping[NodeId, T]):
 
     def to_layered_list(self) -> list[list[T]]:
         """Return values as a list indexed by layer and cluster."""
-        if not all(
-            state is AnnotationState.COMPUTED for state in self._states.values()
-        ):
+        if not all(state is EntryState.COMPUTED for state in self._states.values()):
             raise ValueError("Not all nodes have computed values")
 
         return [
@@ -740,7 +733,7 @@ class IndexedAnnotation(BaseAnnotation[SequenceABC[Any] | np.ndarray]):
             self.check_layer_partitions()
 
     @property
-    def states(self) -> Mapping[NodeId, AnnotationState]:
+    def states(self) -> Mapping[NodeId, EntryState]:
         """The state of every node in the tree."""
         return self._indices.states
 
@@ -942,23 +935,88 @@ class IndexedAnnotation(BaseAnnotation[SequenceABC[Any] | np.ndarray]):
             )
 
 
-class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
-    """Annotations by name, for one tree.
+_NO_VALUE = object()
 
-    The public collection interface is read-only. Annotations are added
-    through `add()`, which validates their identity and tree.
+
+class CorpusEntry(Generic[T]):
+    """One named value for the whole corpus, with one state.
+
+    An entry starts EMPTY, or COMPUTED if made with a value. Writing a value
+    makes it COMPUTED, replacing any earlier value; ``fail`` discards the
+    value and marks it FAILED; ``reset`` discards it and returns it to EMPTY.
+    """
+
+    kind = "corpus"
+
+    def __init__(self, name: str, value: Any = _NO_VALUE) -> None:
+        self.name = name
+        self._value: Any = None
+        self._state = EntryState.EMPTY
+        self._failure_reason: str | None = None
+        if value is not _NO_VALUE:
+            self.write(value)
+
+    @property
+    def state(self) -> EntryState:
+        return self._state
+
+    @property
+    def failure_reason(self) -> str | None:
+        """Why the entry failed, or None if it isn't FAILED."""
+        return self._failure_reason
+
+    @property
+    def value(self) -> T:
+        """The value; raises KeyError unless the entry is COMPUTED."""
+        if self._state is not EntryState.COMPUTED:
+            raise KeyError(f"corpus entry {self.name!r} is {self._state.value}")
+        return self._value
+
+    def write(self, value: T) -> None:
+        """Store ``value`` and mark the entry COMPUTED."""
+        self._value = value
+        self._state = EntryState.COMPUTED
+        self._failure_reason = None
+
+    def fail(self, reason: str | None = None) -> None:
+        """Discard any value and mark the entry FAILED, recording ``reason``."""
+        self._value = None
+        self._state = EntryState.FAILED
+        self._failure_reason = reason
+
+    def reset(self) -> None:
+        """Discard any value and return the entry to EMPTY."""
+        self._value = None
+        self._state = EntryState.EMPTY
+        self._failure_reason = None
+
+    def __repr__(self) -> str:
+        return f"CorpusEntry(name={self.name!r}, state={self._state.value})"
+
+
+class Store(Mapping[str, Any]):
+    """Annotations and corpus entries by name, for one tree.
+
+    An entry is either an annotation, with a value for each node of the tree,
+    or a corpus entry, with one value for the whole corpus. All entries share
+    one set of names. ``store[name]`` and ``store.name`` return the entry
+    itself: the annotation, or the corpus entry, whose value is
+    ``entry.value``.
+
+    The collection interface is read-only; entries are added through ``add``.
+    The node views (``node``, ``node_states``, ``nodes``, ``layer``) cover
+    annotations only.
     """
 
     def __init__(
         self,
         tree: AnnotationTree,
-        annotations: Iterable[BaseAnnotation[Any]] = (),
+        entries: Iterable[BaseAnnotation[Any] | CorpusEntry[Any]] = (),
     ):
         self.tree = tree
-        self._annotations: dict[str, BaseAnnotation[Any]] = {}
-
-        for annotation in annotations:
-            self.add(annotation)
+        self._entries: dict[str, BaseAnnotation[Any] | CorpusEntry[Any]] = {}
+        for entry in entries:
+            self.add(entry)
 
     @classmethod
     def from_clusterer(
@@ -1002,7 +1060,7 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
 
         Returns
         -------
-        AnnotationStore
+        Store
             A store bound to a new ``AnnotationTree`` built from the clusterer.
 
         Raises
@@ -1073,29 +1131,29 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
 
         return cls(tree, annotations)
 
-    def __getitem__(self, name: str) -> BaseAnnotation[Any]:
-        return self._annotations[name]
+    def __getitem__(self, name: str) -> BaseAnnotation[Any] | CorpusEntry[Any]:
+        return self._entries[name]
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._annotations)
+        return iter(self._entries)
 
     def __len__(self) -> int:
-        return len(self._annotations)
+        return len(self._entries)
 
-    def __getattr__(self, name: str) -> BaseAnnotation[Any]:
+    def __getattr__(self, name: str) -> BaseAnnotation[Any] | CorpusEntry[Any]:
         """
         Return the annotation with the given name as an attribute.
 
         Raises AttributeError if the annotation does not exist.
         """
         # Called only after normal attribute lookup fails.
-        annotations = self.__dict__.get("_annotations", {})
+        entries = self.__dict__.get("_entries", {})
 
         try:
-            return annotations[name]
+            return entries[name]
         except KeyError:
             raise AttributeError(
-                f"{type(self).__name__} has no annotation " f"or attribute {name!r}"
+                f"{type(self).__name__} has no entry " f"or attribute {name!r}"
             ) from None
 
     def _check_addable(
@@ -1104,35 +1162,59 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
         *,
         replace: bool = False,
     ) -> None:
-        """Validate that an annotation with this name can be added."""
-        if name in self._annotations and not replace:
+        """Validate that an entry with this name can be added."""
+        if name in self._entries and not replace:
             raise ValueError(
-                f"annotation {name!r} is already in the store; "
+                f"entry {name!r} is already in the store; "
                 "pass replace=True to replace it"
             )
 
         if hasattr(type(self), name) or name in self.__dict__:
             raise ValueError(
-                f"annotation name {name!r} collides with "
-                "an AnnotationStore attribute; use store[{name!r}]"
+                f"entry name {name!r} collides with an attribute "
+                f"of {type(self).__name__}; use store[{name!r}]"
             )
 
     def add(
         self,
-        annotation: BaseAnnotation[Any],
+        entry: BaseAnnotation[Any] | CorpusEntry[Any],
         *,
         replace: bool = False,
     ) -> None:
-        if not isinstance(annotation, BaseAnnotation):
-            raise TypeError("annotation must be a BaseAnnotation")
+        """Add an annotation or a corpus entry under its name.
 
-        name = annotation.name
+        Raises
+        ------
+        TypeError
+            If ``entry`` is neither, or would replace an entry of the other kind.
+        ValueError
+            If an annotation is bound to a different tree, or the name is taken
+            without ``replace`` or collides with an attribute of the store.
+        """
+        if isinstance(entry, BaseAnnotation):
+            if entry.tree is not self.tree:
+                raise ValueError(
+                    f"annotation {entry.name!r} is bound to a different tree"
+                )
+        elif not isinstance(entry, CorpusEntry):
+            raise TypeError("entry must be a BaseAnnotation or a CorpusEntry")
 
-        if annotation.tree is not self.tree:
-            raise ValueError(f"annotation {name!r} is bound to a different tree")
-
+        name = entry.name
         self._check_addable(name, replace=replace)
-        self._annotations[name] = annotation
+        current = self._entries.get(name)
+        if current is not None and current.kind != entry.kind:
+            raise TypeError(
+                f"entry {name!r} is of kind {current.kind!r} and can't be "
+                f"replaced by an entry of kind {entry.kind!r}"
+            )
+        self._entries[name] = entry
+
+    def _annotation_items(self) -> Iterator[tuple[str, BaseAnnotation[Any]]]:
+        return (
+            (name, entry)
+            for name, entry in self._entries.items()
+            if isinstance(entry, BaseAnnotation)
+        )
 
     def node(self, node: NodeId) -> dict[str, Any]:
         """Return computed annotation values for one node."""
@@ -1140,17 +1222,17 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
 
         return {
             name: annotation[node]
-            for name, annotation in self._annotations.items()
-            if annotation.states[node] is AnnotationState.COMPUTED
+            for name, annotation in self._annotation_items()
+            if annotation.states[node] is EntryState.COMPUTED
         }
 
-    def node_states(self, node: NodeId) -> dict[str, AnnotationState]:
+    def node_states(self, node: NodeId) -> dict[str, EntryState]:
         """Return the state of every annotation for one node."""
         node = self.tree.check(node)
 
         return {
             name: annotation.states[node]
-            for name, annotation in self._annotations.items()
+            for name, annotation in self._annotation_items()
         }
 
     def nodes(
@@ -1163,15 +1245,19 @@ class AnnotationStore(Mapping[str, BaseAnnotation[Any]]):
         return self.nodes(self.tree.layer(layer_id))
 
     def __repr__(self) -> str:
-        if not self._annotations:
-            return "AnnotationStore(empty)"
-
+        cls = type(self).__name__
+        if not self._entries:
+            return f"{cls}(empty)"
         total = len(self.tree)
         parts = ", ".join(
-            f"{name}[{len(annotation)}/{total}]"
-            for name, annotation in self._annotations.items()
+            (
+                f"{name}[{len(entry)}/{total}]"
+                if isinstance(entry, BaseAnnotation)
+                else f"{name}[{entry.state.value}]"
+            )
+            for name, entry in self._entries.items()
         )
-        return f"AnnotationStore({parts})"
+        return f"{cls}({parts})"
 
 
 class Order(Enum):
@@ -1227,11 +1313,15 @@ class Annotator(Protocol):
         computed for a unit, otherwise that unit is recorded as failed.
     outputs : Sequence[str]
         Names of the annotations ``annotate`` produces.
-    algorithm_type : str or Mapping
-        The shorthand contract. Either a string ``"<input kind>-<output kind>"``
-        such as ``"node-node"``, applied to every input, or a mapping
-        ``{input name: (input kind, output kind)}`` with one entry for each name in
-        ``inputs`` and ``optional_inputs``. All the output kinds must be the same.
+    input_specs : str, InputSpec or Mapping, optional
+        How each input is read. A string naming an input spec (such as ``"node"``)
+        or an ``InputSpec`` instance applies to every name in ``inputs`` and
+        ``optional_inputs``; a mapping gives one for each of those names.
+        Defaults to ``"node"``.
+    output_spec : str or OutputSpec, optional
+        How outputs are written: ``"node"`` (one value per node) or
+        ``"multinode"`` (one mapping of node to value for each group), or an
+        ``OutputSpec`` instance. Defaults to ``"node"``.l_inputs``. All the output kinds must be the same.
 
     The following are not declared on the protocol because they can be omitted:
 
@@ -1242,16 +1332,10 @@ class Annotator(Protocol):
         What the annotator is for, ``None`` if omitted. ``"exemplar"`` marks an annotator
         that selects exemplars; ``Toponymy`` gives one with an unset ``null_topic``
         the mean embedding vector.
-    algorithm_input_type, algorithm_output_type : Mapping, str
-        The explicit contract, an alternative to ``algorithm_type`` that must define
-        both. ``algorithm_input_type`` maps each name in ``inputs`` and
-        ``optional_inputs`` to an input kind. ``algorithm_output_type`` is an output
-        kind, or a mapping from each name in ``outputs`` to one, all the same. If both
-        forms are defined, ``algorithm_type`` is used and a warning is issued.
 
     Notes
     -----
-    An input kind is a string or an ``InputSpec`` instance. Use an instance to set
+    An input spec given by a name (a string) or an ``InputSpec`` instance. Use an instance to set
     options such as ``source`` and ``from_output`` (read an output of the same run).
 
     - ``"node"``: the annotation's value at the unit.
@@ -1262,14 +1346,12 @@ class Annotator(Protocol):
       groups; without ``groups`` it is gathered over another input's groups.
     - ``"layer"``: a mapping of the values for the selected nodes of a layer, with
       one ``annotate`` call per layer. See ``LayerInput``.
-
-    An output kind is ``"node"`` (one value per node) or ``"multinode"`` (one mapping
-    of node to value for each group).
     """
 
     inputs: Sequence[str]
     outputs: Sequence[str]
-    algorithm_type: Any
+    input_specs: Any = "node"
+    output_spec: Any = "node"
     execution_mode: str = "sync"
     execution_strategy: ExecutionStrategy = SequentialExecutionStrategy()
 
@@ -1405,7 +1487,7 @@ class NodeInput(InputSpec):
 
     def gather(self, annotation, unit, prepared):
         state = annotation.states[unit]
-        if getattr(state, "value", state) != AnnotationState.COMPUTED.value:
+        if getattr(state, "value", state) != EntryState.COMPUTED.value:
             raise NotAvailable(f"{annotation.name!r} is not computed for {unit}")
         return annotation[unit]
 
@@ -1512,8 +1594,12 @@ class PrepareMethodNodeInput(InputSpec):
         return prepared
 
 
+class OutputSpec:
+    """Base of every output spec: how an annotator's results are written."""
+
+
 @dataclass(frozen=True)
-class NodeOutput:
+class NodeOutput(OutputSpec):
     def write(self, annotation, unit, value):
         """Write the value at the node; return () since no node is left without one."""
         annotation[unit] = value
@@ -1521,12 +1607,12 @@ class NodeOutput:
 
     def fail(self, annotation, unit, keep_computed=False):
         """Mark the node failed, unless ``keep_computed`` and it already has a value."""
-        if not (keep_computed and annotation.states[unit] is AnnotationState.COMPUTED):
+        if not (keep_computed and annotation.states[unit] is EntryState.COMPUTED):
             annotation.fail(unit)
 
 
 @dataclass(frozen=True)
-class MultiNodeOutput:
+class MultiNodeOutput(OutputSpec):
     def write(self, annotation, unit, values):
         """Write the values for nodes of the group; return the nodes left without one."""
         for node in values:
@@ -1541,9 +1627,7 @@ class MultiNodeOutput:
     def fail(self, annotation, unit, keep_computed=False):
         """Mark each node failed, except, with ``keep_computed``, those with a value."""
         for node in unit:
-            if not (
-                keep_computed and annotation.states[node] is AnnotationState.COMPUTED
-            ):
+            if not (keep_computed and annotation.states[node] is EntryState.COMPUTED):
                 annotation.fail(node)
 
 
@@ -1559,39 +1643,20 @@ OUTPUT_SPECS = {
     "multinode": MultiNodeOutput,
 }
 
-
-def _normalize_output_spec(output_spec):
-    if isinstance(output_spec, str):
-        try:
-            return OUTPUT_SPECS[output_spec]()
-        except KeyError as e:
-            raise ValueError(f"unknown output spec {output_spec!r}") from e
-    return output_spec
+_REPLACED_CONTRACT_FIELDS = (
+    "algorithm_type",
+    "algorithm_input_type",
+    "algorithm_output_type",
+)
 
 
-def _resolve_algorithm_contract(annotator):
-    has_algorithm_type = hasattr(annotator, "algorithm_type")
-    has_algorithm_input_type = hasattr(annotator, "algorithm_input_type")
-    has_algorithm_output_type = hasattr(annotator, "algorithm_output_type")
-
-    if has_algorithm_type:
-        return "shorthand", getattr(annotator, "algorithm_type")
-
-    if has_algorithm_input_type or has_algorithm_output_type:
-        if not (has_algorithm_input_type and has_algorithm_output_type):
-            raise TypeError(
-                "explicit algorithm contract requires both algorithm_input_type "
-                "and algorithm_output_type"
-            )
-        return "explicit", (
-            getattr(annotator, "algorithm_input_type"),
-            getattr(annotator, "algorithm_output_type"),
+def _reject_replaced_contract_fields(source):
+    stale = [name for name in _REPLACED_CONTRACT_FIELDS if hasattr(source, name)]
+    if stale:
+        raise TypeError(
+            f"{type(source).__name__} defines {stale}, which were replaced by "
+            "input_specs and output_spec"
         )
-
-    raise TypeError(
-        "an Annotator needs either algorithm_type or "
-        "(algorithm_input_type and algorithm_output_type)"
-    )
 
 
 def _validate_annotator_contract(annotator):
@@ -1599,105 +1664,93 @@ def _validate_annotator_contract(annotator):
     missing = [name for name in required if not hasattr(annotator, name)]
     if missing:
         raise TypeError(
-            "an Annotator needs inputs, outputs, annotate, and algorithm "
-            f"contract fields; missing {missing}"
+            f"an Annotator needs inputs, outputs and annotate; missing {missing}"
         )
     if not callable(getattr(annotator, "annotate", None)):
         raise TypeError("annotator.annotate must be callable")
-
-    return _resolve_algorithm_contract(annotator)
-
-
-def _has_both_algorithm_contract_forms(annotator) -> bool:
-    return (
-        hasattr(annotator, "algorithm_type")
-        and hasattr(annotator, "algorithm_input_type")
-        and hasattr(annotator, "algorithm_output_type")
-    )
+    _reject_replaced_contract_fields(annotator)
 
 
-def parse_algorithm_type(annotator, *, resolved_contract=None):
-    """Given an annotator, format the algorithm_type in the canonical form:
-    return ({input_name: InputSpec}, output_spec)."""
-    names = tuple(annotator.inputs) + tuple(getattr(annotator, "optional_inputs", ()))
-    mode, algorithm_contract = (
-        resolved_contract
-        if resolved_contract is not None
-        else _resolve_algorithm_contract(annotator)
-    )
-
-    if mode == "shorthand":
-        algorithm_type = algorithm_contract
-
-        if isinstance(algorithm_type, str):
-            lhs, rhs = algorithm_type.split("-")
-            specs = {
-                name: (INPUT_SPECS[lhs]() if isinstance(lhs, str) else lhs)
-                for name in names
-            }
-            for name, spec in specs.items():
-                if spec.source is not None and spec.from_output is not None:
-                    raise ValueError(
-                        f"input {name!r} can't set both source and from_output"
-                    )
-            return specs, _normalize_output_spec(rhs)
-
-        if set(algorithm_type) != set(names):
+def _make_input_spec(value):
+    if isinstance(value, str):
+        try:
+            return INPUT_SPECS[value]()
+        except KeyError:
             raise ValueError(
-                f"algorithm_type keys {sorted(algorithm_type)} must match "
-                f"inputs + optional_inputs {sorted(names)}"
-            )
-
-        specs, output_specs = {}, set()
-        for name, (lhs, rhs) in algorithm_type.items():
-            spec = INPUT_SPECS[lhs]() if isinstance(lhs, str) else lhs
-            if spec.source is not None and spec.from_output is not None:
-                raise ValueError(
-                    f"input {name!r} can't set both source and from_output"
-                )
-            specs[name] = spec
-            output_specs.add(_normalize_output_spec(rhs))
-
-        if len(output_specs) != 1:
-            raise ValueError(
-                f"all inputs must have the same kind of output, got {output_specs}"
-            )
-        return specs, output_specs.pop()
-
-    algorithm_input_type, algorithm_output_type = algorithm_contract
-
-    if set(algorithm_input_type) != set(names):
-        raise ValueError(
-            f"algorithm_input_type keys {sorted(algorithm_input_type)} must match "
-            f"inputs + optional_inputs {sorted(names)}"
+                f"unknown input spec {value!r}; expected one of "
+                f"{sorted(INPUT_SPECS)} or an InputSpec instance"
+            ) from None
+    if not isinstance(value, InputSpec):
+        raise TypeError(
+            "an input spec must be a string or an InputSpec instance, " f"got {value!r}"
         )
+    return value
 
-    specs = {}
-    for name, lhs in algorithm_input_type.items():
-        spec = INPUT_SPECS[lhs]() if isinstance(lhs, str) else lhs
+
+def _parse_input_specs(source, default):
+    # check names
+    inputs = tuple(source.inputs)
+    optional_inputs = tuple(getattr(source, "optional_inputs", ()))
+    for label, names in (("inputs", inputs), ("optional_inputs", optional_inputs)):
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"{label} has duplicate names: {duplicates}")
+    both = sorted(set(inputs) & set(optional_inputs))
+    if both:
+        raise ValueError(f"names in both inputs and optional_inputs: {both}")
+    names = inputs + optional_inputs
+
+    input_specs = getattr(source, "input_specs", default)
+
+    if isinstance(input_specs, Mapping):
+        missing = sorted(set(names) - set(input_specs))
+        unknown = sorted(set(input_specs) - set(names))
+        if missing or unknown:
+            raise ValueError(
+                "input_specs must give one input spec per input; "
+                f"missing {missing}, unknown {unknown}"
+            )
+        specs = {name: _make_input_spec(input_specs[name]) for name in names}
+    else:
+        specs = {name: _make_input_spec(input_specs) for name in names}
+
+    for name, spec in specs.items():
         if spec.source is not None and spec.from_output is not None:
             raise ValueError(f"input {name!r} can't set both source and from_output")
-        specs[name] = spec
+    return specs
 
-    if isinstance(algorithm_output_type, Mapping):
-        outputs = tuple(annotator.outputs)
-        if set(algorithm_output_type) != set(outputs):
-            raise ValueError(
-                f"algorithm_output_type keys {sorted(algorithm_output_type)} must "
-                f"match outputs {sorted(outputs)}"
-            )
-        output_specs = {
-            _normalize_output_spec(spec) for spec in algorithm_output_type.values()
-        }
-        if len(output_specs) != 1:
-            raise ValueError(
-                "all outputs must have the same output kind in this executor"
-            )
-        output_spec = output_specs.pop()
-    else:
-        output_spec = _normalize_output_spec(algorithm_output_type)
 
-    return specs, output_spec
+def parse_annotator_input_specs(annotator):
+    """Return ``{input name: InputSpec}`` from an annotator's ``input_specs``.
+
+    A string or an ``InputSpec`` instance applies to every name in ``inputs``
+    and ``optional_inputs``; a mapping must give one for each of those names.
+    Defaults to ``"node"``.
+    """
+    return _parse_input_specs(annotator, default="node")
+
+
+def parse_annotator_output_spec(annotator):
+    """Return the ``OutputSpec`` from an annotator's ``output_spec``.
+
+    A string (``"node"`` or ``"multinode"``) or an ``OutputSpec`` instance.
+    Defaults to ``"node"``.
+    """
+    output_spec = getattr(annotator, "output_spec", "node")
+    if isinstance(output_spec, str):
+        try:
+            return OUTPUT_SPECS[output_spec]()
+        except KeyError:
+            raise ValueError(
+                f"unknown output spec {output_spec!r}; expected one of "
+                f"{sorted(OUTPUT_SPECS)} or an OutputSpec instance"
+            ) from None
+    if not isinstance(output_spec, OutputSpec):
+        raise TypeError(
+            "an output spec must be a string or an OutputSpec instance, "
+            f"got {output_spec!r}"
+        )
+    return output_spec
 
 
 @dataclass
@@ -1716,7 +1769,7 @@ class RunContext:
 class Executor:
     """Executes annotators against its annotation store."""
 
-    def __init__(self, store: AnnotationStore, runner: Runner = None):
+    def __init__(self, store: Store, runner: Runner = None):
         self.store = store
         self.runner = runner or Runner()
 
@@ -1733,26 +1786,11 @@ class Executor:
         output_names: Mapping[str, str] | None = None,
     ) -> RunContext:
 
-        resolved_contract = _validate_annotator_contract(annotator)
-
-        if _has_both_algorithm_contract_forms(annotator):
-            warn(
-                "annotator defines both algorithm_type and "
-                "(algorithm_input_type, algorithm_output_type); "
-                "using algorithm_type and ignoring explicit fields"
-            )
+        _validate_annotator_contract(annotator)
+        specs = parse_annotator_input_specs(annotator)
+        output = parse_annotator_output_spec(annotator)
         required_inputs = set(annotator.inputs)
         optional_inputs = set(getattr(annotator, "optional_inputs", ()))
-        if len(set(required_inputs)) != len(required_inputs):
-            raise ValueError("annotator.inputs do not match")
-
-        if len(set(optional_inputs)) != len(optional_inputs):
-            raise ValueError("annotator.optional_inputs contains duplicate names")
-
-        specs, output = parse_algorithm_type(
-            annotator, resolved_contract=resolved_contract
-        )
-        required_inputs = set(annotator.inputs)
         outputs = tuple(annotator.outputs)
         input_names = dict(input_names or {})
         output_names = dict(output_names or {})
@@ -1784,6 +1822,15 @@ class Executor:
                 )
             else:
                 reads_from[name] = writes_to[spec.from_output]
+
+        ## TODO: in-between check will be generalized at a later step
+        for name in specs:
+            entry = self.store.get(reads_from[name])
+            if entry is not None and not isinstance(entry, BaseAnnotation):
+                raise TypeError(
+                    f"input {name!r} reads {reads_from[name]!r}, which is "
+                    "not an annotation"
+                )
 
         available = set(self.store) | set(writes_to.values())
         missing_required = [
@@ -1824,6 +1871,9 @@ class Executor:
         for store_name in writes_to.values():
             if store_name in self.store:
                 annotation = self.store[store_name]
+                ### XXX TODO: change this check once accepting corpus entries as outputs
+                if not isinstance(annotation, BaseAnnotation):
+                    raise TypeError(f"output {store_name!r} is not an annotation")
                 if isinstance(annotation, IndexedAnnotation):
                     raise TypeError(
                         f"output annotation {store_name!r} must not be an "
@@ -1868,6 +1918,11 @@ class Executor:
         if len(unit_sources) > 1:
             raise ValueError("only one input may define the units")
         if unit_sources:
+            if isinstance(output, NodeOutput):
+                raise ValueError(
+                    "an input groups nodes into units, so output_spec must be "
+                    "'multinode', not 'node'"
+                )
             unit_groups = unit_sources[0]
             seen, result = set(), []
             for group in unit_groups:
