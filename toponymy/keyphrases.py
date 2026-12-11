@@ -859,6 +859,7 @@ class InformationWeightedKeyphraseAnnotator:
 
     def __init__(
         self,
+        *,
         n_keyphrases: int = 16,
         prior_strength: float = 0.1,
         weight_power: float = 2.0,
@@ -1106,6 +1107,7 @@ class CentralKeyphraseAnnotator:
 
     def __init__(
         self,
+        *,
         n_keyphrases: int = 16,
         diversify_alpha: float = 1.0,
     ):
@@ -1380,6 +1382,7 @@ class BM25KeyphraseAnnotator:
 
     def __init__(
         self,
+        *,
         n_keyphrases: int = 16,
         k1: float = 1.5,
         b: float = 0.75,
@@ -1644,6 +1647,7 @@ class SubmodularKeyphraseAnnotator:
 
     def __init__(
         self,
+        *,
         n_keyphrases: int = 16,
         prior_strength: float = 0.01,
         weight_power: float = 2.0,

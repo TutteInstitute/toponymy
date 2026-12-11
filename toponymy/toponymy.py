@@ -200,9 +200,8 @@ class Toponymy:
         ``exemplars`` and ``exemplar_original_indices``. An annotator with ``role = "exemplar"`` and an unset
         ``null_topic`` gets the mean of the embedding vectors. If None, the exemplars are made with the exemplar_method given to fit, using the
         settings of the cluster layers.
-        They may also include one that outputs ``keyphrases``. Then fit builds no keyphrase corpus of its own
-        (``object_x_keyphrase_matrix_``, ``keyphrase_list_`` and ``keyphrase_vectors_`` are not set), so that
-        annotator must bring its own, and ``keyphrase_method`` cannot be given.
+        They are run in order, and nothing else is: to have keyphrases, include the keyphrase producers (e.g. KeyphraseBuilder(),
+        KeyphraseVectorProducer(embedding_model)) and a keyphrase annotator. Neither exemplar_method nor keyphrase_method can be given.
     disambiguate: bool, optional
         Whether to rename topics whose names clash with others in the same layer. If True (the default),
         the topic namer writes ``draft_topic_names`` and the disambiguator turns them into ``topic_names``;

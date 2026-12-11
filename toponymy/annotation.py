@@ -1132,7 +1132,10 @@ class Store(Mapping[str, Any]):
 
             annotations.extend([centroids, cluster_vectors])
 
-        return cls(tree, annotations)
+        entries: list[BaseAnnotation[Any] | CorpusEntry[Any]] = list(annotations)
+        if objects is not None:
+            entries.append(CorpusEntry("objects", objects))
+        return cls(tree, entries)
 
     def __getitem__(self, name: str) -> BaseAnnotation[Any] | CorpusEntry[Any]:
         return self._entries[name]
@@ -1325,7 +1328,7 @@ class Annotator(Protocol):
     output_spec : str or OutputSpec, optional
         How outputs are written: ``"node"`` (one value per node) or
         ``"multinode"`` (one mapping of node to value for each group), or an
-        ``OutputSpec`` instance. Defaults to ``"node"``.l_inputs``. All the output kinds must be the same.
+        ``OutputSpec`` instance. Defaults to ``"node"``.
     execution_mode : str
         ``"sync"`` (the default) calls ``annotate``; ``"async"`` calls
         ``aannotate``. An annotator may define both.

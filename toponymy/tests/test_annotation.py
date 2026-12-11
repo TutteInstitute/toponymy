@@ -1000,6 +1000,7 @@ def test_store_from_clusterer_adds_objects_and_vectors_when_given(
         "cluster_object_indices",
         "cluster_objects",
         "cluster_object_vectors",
+        "objects",
     }
     for node in store.tree.nodes:
         indices = store.cluster_object_indices[node]

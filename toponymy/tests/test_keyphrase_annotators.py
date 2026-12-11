@@ -4,7 +4,16 @@ import numpy as np
 import pytest
 from sklearn.exceptions import NotFittedError
 
-from toponymy.annotation import Store, Executor, NodeId
+from toponymy.annotation import (
+    CorpusEntry,
+    CorpusInput,
+    EntryState,
+    Executor,
+    NodeId,
+    parse_annotator_input_specs,
+    Store,
+)
+
 from toponymy.keyphrases import (
     BM25KeyphraseAnnotator,
     CentralKeyphraseAnnotator,
@@ -73,7 +82,7 @@ def legacy_keyphrases(function, layers, corpus, embedder, **params):
             corpus["keyphrase_list"],
             vectors,
             embedder,
-            **PARAMS,
+            **params,
         )
         for layer in layers
     ]

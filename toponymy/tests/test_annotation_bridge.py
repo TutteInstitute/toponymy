@@ -5,7 +5,11 @@ import pytest
 import scipy.sparse
 
 from toponymy._annotation_bridge import copy_layers_to_store
-from toponymy.annotation import Annotation, Store, AnnotationTree
+from toponymy.annotation import (
+    Annotation,
+    Store,
+    AnnotationTree,
+)
 from toponymy.cluster_layer import ClusterLayerSummaryText, ClusterLayerText
 from toponymy.clustering import build_cluster_tree, centroids_from_labels
 from toponymy.exemplar_texts import DiverseExemplarAnnotator, diverse_exemplars
@@ -15,6 +19,7 @@ from toponymy.keyphrases import (
     InformationWeightedKeyphraseAnnotator,
     KeyphraseBuilder,
     SubmodularKeyphraseAnnotator,
+    KeyphraseVectorProducer,
 )
 from toponymy.tests.helpers.dummy_wrappers import CountingNamer, SummaryCountingNamer
 from toponymy.toponymy import Toponymy, _keyphrase_annotator, _with_null_topic
@@ -496,9 +501,12 @@ def test_fit_rejects_an_unknown_subtopic_method(
 def test_fit_runs_the_given_annotators(
     make_model, embedder, all_sentences, object_vectors, clusterable_vectors
 ):
+    exemplar_annotator = DiverseExemplarAnnotator(n_exemplars=3)
     model = make_model(
         annotators=[
-            DiverseExemplarAnnotator(n_exemplars=3),
+            exemplar_annotator,
+            KeyphraseBuilder(n_jobs=1),
+            KeyphraseVectorProducer(embedder),
             CentralKeyphraseAnnotator(n_keyphrases=3),
         ]
     ).fit(all_sentences, object_vectors, clusterable_vectors)
@@ -513,7 +521,15 @@ def test_fit_runs_the_given_annotators(
             object_to_text_function=None,
         )
         assert (layer.exemplars, layer.exemplar_indices) == expected
-    assert annotator.null_topic is None
+    assert exemplar_annotator.null_topic is None
+
+    # The listed producers made the keyphrase corpus from the store's objects,
+    # and fit made none of its own
+    store = model.store_
+    expected_corpus = KeyphraseBuilder(n_jobs=1).produce(objects=all_sentences)
+    assert store.keyphrase_list.value == expected_corpus["keyphrase_list"]
+    assert len(store.keyphrase_vectors.value) == len(store.keyphrase_list.value)
+    assert "aligned_texts" not in store
 
     # fit built no keyphrase corpus of its own, and copied the annotator's keyphrases
     for layer_id, layer in enumerate(model.cluster_layers_):
