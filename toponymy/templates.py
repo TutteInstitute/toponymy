@@ -1,6 +1,8 @@
 import jinja2
 import re
 
+from typing import Any, Dict
+
 SUMMARY_KINDS = [
     "domain expert level (8 to 15 word)",
     "very specific and detailed (6 to 12 word)",
@@ -17,6 +19,74 @@ GET_TOPIC_NAME_REGEX = (
 )
 GET_TOPIC_NAME_AND_SUMMARY_REGEX = r'\{\s*"topic_analysis":\s*.*?,\s*"topic_summary":\s*.*?,\s*"topic_name":\s*.*?(?:,\s*"topic_specificity":\s*[\w.]+|")\s*\}'
 GET_TOPIC_CLUSTER_NAMES_REGEX = r'\{\s*"new_topic_name_mapping":\s*\{.*?"\s*\}(?:\s*,\s*"topic_specificities":\s*\[.*?\])?\s*\}'
+
+
+def _strict_object_schema(properties: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    A JSON schema for an object that requires every property it declares and allows
+    no others, which is the shape providers ask for in order to enforce a schema.
+    """
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+# JSON schemas for the responses the regexes above parse, so that a provider able to
+# enforce a schema can be asked for exactly that response. Properties are declared in
+# the order the regexes expect, because that is the order a provider enforcing the
+# schema writes them in (checked against OpenAI and Anthropic). The specificity scores
+# are required because the prompts ask for them.
+TOPIC_NAME_JSON_SCHEMA = _strict_object_schema(
+    {
+        "topic_name": {"type": "string"},
+        "topic_specificity": {"type": "number"},
+    }
+)
+TOPIC_NAME_AND_SUMMARY_JSON_SCHEMA = _strict_object_schema(
+    {
+        "topic_analysis": {"type": "string"},
+        "topic_summary": {"type": "string"},
+        "topic_name": {"type": "string"},
+        "topic_specificity": {"type": "number"},
+    }
+)
+
+
+def default_topic_cluster_names_json_schema(
+    render_params: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Build the JSON schema for a response that renames a group of topics.
+
+    The topics being renamed become the keys of ``new_topic_name_mapping``, numbered
+    as they are in the prompt ("1. <old name>"). A provider enforcing the schema then
+    has to return one new name for each topic, under the key the prompt gave it.
+
+    Parameters
+    ----------
+    render_params : Dict[str, Any]
+        The parameters the prompt is rendered with. The current names of the topics
+        being renamed are read from "topics", in the order the prompt lists them.
+
+    Returns
+    -------
+    json_schema: Dict[str, Any]
+        The JSON schema for the response.
+    """
+    return _strict_object_schema(
+        {
+            "new_topic_name_mapping": _strict_object_schema(
+                {
+                    f"{index}. {old_name}": {"type": "string"}
+                    for index, old_name in enumerate(render_params["topics"], start=1)
+                }
+            ),
+            "topic_specificities": {"type": "array", "items": {"type": "number"}},
+        }
+    )
 
 
 def default_extract_topic_names(json_response, old_names, topic_name_info_raw):
@@ -156,6 +226,7 @@ where SCORE is a value in the range 0 to 1.
 """),
         "extract_topic_name": lambda json_response: str(json_response["topic_name"]),
         "get_topic_name_regex": GET_TOPIC_NAME_REGEX,
+        "json_schema": TOPIC_NAME_JSON_SCHEMA,
     },
     "disambiguate_topics": {
         "system": jinja2.Template("""
@@ -277,6 +348,7 @@ The response must contain only JSON with no preamble and must have one entry for
 """),
         "extract_topic_names": default_extract_topic_names,
         "get_topic_names_regex": GET_TOPIC_CLUSTER_NAMES_REGEX,
+        "json_schema": default_topic_cluster_names_json_schema,
     },
 }
 
@@ -385,6 +457,13 @@ where SCORE is a value in the range 0 to 1.
 """),
         "extract_topic_name": lambda json_response: f'{json_response["english_topic_name"]} / {json_response["nom_du_sujet_en_français"]}',
         "get_topic_name_regex": r'\{\s*"english_topic_name":\s*.*?,\s*"nom_du_sujet_en_français":\s*.*?(?:,\s*"topic_specificity":\s*[\w.]+|")\s*\}',
+        "json_schema": _strict_object_schema(
+            {
+                "english_topic_name": {"type": "string"},
+                "nom_du_sujet_en_français": {"type": "string"},
+                "topic_specificity": {"type": "number"},
+            }
+        ),
     },
     "disambiguate_topics": {
         "system": jinja2.Template("""
@@ -506,6 +585,7 @@ The response must contain only JSON with no preamble and must have one entry for
 """),
         "extract_topic_names": default_extract_topic_names,
         "get_topic_names_regex": GET_TOPIC_CLUSTER_NAMES_REGEX,
+        "json_schema": default_topic_cluster_names_json_schema,
     },
 }
 
@@ -652,6 +732,7 @@ representing how specific and well-defined the topic name is given the input inf
             json_response["topic_analysis"],
         ),
         "get_topic_name_regex": GET_TOPIC_NAME_AND_SUMMARY_REGEX,
+        "json_schema": TOPIC_NAME_AND_SUMMARY_JSON_SCHEMA,
     },
     "disambiguate_topics": {
         "system": jinja2.Template("""
@@ -785,5 +866,6 @@ The response must contain only JSON with no preamble and must have one entry for
 """),
         "extract_topic_names": default_extract_topic_names,
         "get_topic_names_regex": GET_TOPIC_CLUSTER_NAMES_REGEX,
+        "json_schema": default_topic_cluster_names_json_schema,
     },
 }
