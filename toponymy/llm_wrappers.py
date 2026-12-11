@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import os
 import string
 from unittest import result
@@ -72,6 +73,39 @@ DEFAULT_CONNECTIVITY_PROMPT = (
     "Do not use markdown or code blocks.\n\n"
     '{"status": "ok"}'
 )
+
+DEFAULT_CONNECTIVITY_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {"status": {"type": "string"}},
+    "required": ["status"],
+    "additionalProperties": False,
+}
+
+
+def _connectivity_probe_prompt(
+    prompt: str, system_prompt: str | None = None
+) -> Dict[str, Any]:
+    """
+    The prompt a connectivity check sends.
+
+    The default connectivity prompt asks for a response of a known shape, so it
+    carries the JSON schema of that response the way a naming prompt does, and the
+    check exercises the output mode naming will use. A prompt the caller wrote has no
+    known shape, so it carries ``None`` in place of a schema. Saying so explicitly is
+    what tells a wrapper that requires a schema apart from a prompt that was built
+    without one by mistake.
+    """
+    if system_prompt is None:
+        probe_prompt = {"combined": prompt}
+    else:
+        probe_prompt = {"system": system_prompt, "user": prompt}
+
+    if prompt == DEFAULT_CONNECTIVITY_PROMPT:
+        probe_prompt["json_schema"] = copy.deepcopy(DEFAULT_CONNECTIVITY_JSON_SCHEMA)
+    else:
+        probe_prompt["json_schema"] = None
+
+    return probe_prompt
 
 
 @dataclass
@@ -727,6 +761,15 @@ class LLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
         """
         return True
 
+    @property
+    def supports_json_schema(self) -> bool:
+        """
+        Check if the LLM wrapper sends the JSON schema a prompt carries to its
+        provider, so that the provider holds the response to it.
+        By default, it does not. Only the LiteLLM based wrappers do.
+        """
+        return False
+
     def test_llm_connectivity(self) -> str:
         result = self.connectivity_status()
 
@@ -772,15 +815,16 @@ class LLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
         }
 
         try:
+            probe_prompt = _connectivity_probe_prompt(prompt, system_prompt)
             if system_prompt is None:
                 response = self._call_llm(
-                    {"combined": prompt},
+                    probe_prompt,
                     temperature=0.4,
                     max_tokens=128,
                 )
             else:
                 response = self._call_llm_with_system_prompt(
-                    {"system": system_prompt, "user": prompt},
+                    probe_prompt,
                     temperature=0.4,
                     max_tokens=128,
                 )
@@ -1348,6 +1392,15 @@ class AsyncLLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
         """
         return True
 
+    @property
+    def supports_json_schema(self) -> bool:
+        """
+        Check if the LLM wrapper sends the JSON schema a prompt carries to its
+        provider, so that the provider holds the response to it.
+        By default, it does not. Only the LiteLLM based wrappers do.
+        """
+        return False
+
     async def atest_llm_connectivity(self) -> str:
         result = await self.aconnectivity_status()
 
@@ -1395,8 +1448,8 @@ class AsyncLLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
         }
 
         try:
+            probe_prompt = _connectivity_probe_prompt(prompt, system_prompt)
             if system_prompt is None:
-                probe_prompt = {"combined": prompt}
                 try:
                     response = await self._call_single_llm(
                         probe_prompt, temperature=0.4, max_tokens=128
@@ -1409,7 +1462,6 @@ class AsyncLLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
                         raise RuntimeError("Connectivity probe returned no responses")
                     response = responses[0]
             else:
-                probe_prompt = {"system": system_prompt, "user": prompt}
                 try:
                     response = await self._call_single_llm_with_system(
                         probe_prompt,
@@ -1729,7 +1781,160 @@ try:
         UnprocessableEntityError,
     )
 
-    class LiteLLMNamer(LLMWrapper):
+    JSON_SCHEMA_RESPONSE_NAME = "response"
+
+    class _LiteLLMResponseFormat:
+        """
+        How a LiteLLM based namer chooses the ``response_format`` it sends with a
+        prompt. The synchronous and asynchronous namers share it.
+
+        Two options decide it. ``use_json_schema`` is about the JSON schema a prompt
+        carries, and ``use_json_object`` is about the weaker request for some JSON
+        object. Each is True, False, or None to go by what litellm reports for the
+        model:
+
+        ===============  ===============  ==========================================
+        use_json_schema  use_json_object  response_format
+        ===============  ===============  ==========================================
+        True             True             an error when the namer is built
+        True             False or None    the prompt's schema
+        False            True             json_object
+        False            False            none
+        False            None             json_object, if the model supports it
+        None             True             json_object
+        None             False            none
+        None             None             the prompt's schema, if the model supports
+                                          schemas; else json_object, if the model
+                                          supports that; else none
+        ===============  ===============  ==========================================
+
+        A prompt that carries no schema is sent as though ``use_json_schema`` were
+        False. The exception is ``use_json_schema=True``, which makes a prompt that
+        was built without a schema an error.
+        """
+
+        # A provider turns down a request it will not accept with one of these two,
+        # whichever provider it is. What the message says is the provider's own
+        # wording, and no two word a refused schema alike, so nothing here reads it.
+        REJECTED_REQUEST_EXCEPTIONS = (BadRequestError, UnprocessableEntityError)
+
+        def _set_response_format_options(
+            self, use_json_object: bool | None, use_json_schema: bool | None
+        ) -> None:
+            if use_json_object is True and use_json_schema is True:
+                raise ValueError(
+                    "use_json_object and use_json_schema cannot both be True, because "
+                    "a request carries one response_format. Set the one you want, or "
+                    "leave both as None to have it chosen for the model."
+                )
+            self.use_json_object = use_json_object  # set by user
+            self._resolved_use_json_object: bool | None = None  # set internally
+            self.use_json_schema = use_json_schema  # set by user
+            self._resolved_use_json_schema: bool | None = None  # set internally
+            self._warned_of_json_schema_fallback = False
+
+        def _detect_json_schema_support(self) -> bool:
+            try:
+                return bool(litellm.supports_response_schema(model=self.model))
+            except Exception:
+                logger.warning(
+                    f"Failed to detect json_schema support for model {self.model}, assuming not supported"
+                )
+                return False
+
+        def _should_use_json_schema(self) -> bool:
+            if self.use_json_schema is not None:
+                return self.use_json_schema
+
+            if self.use_json_object is not None:
+                # Whoever set use_json_object has chosen what to send, which leaves
+                # nothing to detect.
+                return False
+
+            if self._resolved_use_json_schema is None:
+                self._resolved_use_json_schema = self._detect_json_schema_support()
+            return self._resolved_use_json_schema
+
+        @property
+        def supports_json_schema(self) -> bool:
+            """
+            Whether this namer sends the JSON schema a prompt carries, so that the
+            provider holds the response to it.
+
+            True when ``use_json_schema`` is True. False when it is False, or when
+            ``use_json_object`` was set instead. Otherwise it is what litellm reports
+            for the model. This is what the namer will try: a provider can still turn
+            down one schema, and that prompt is then sent without it.
+            """
+            return self._should_use_json_schema()
+
+        def _response_format(self, prompt: Dict[str, Any] | None = None) -> dict | None:
+            """
+            The ``response_format`` to send with a prompt, or None to send none.
+
+            A request built without a prompt gets what a prompt without a schema
+            would, which is how a request is sent again once its schema has been
+            turned down.
+            """
+            if prompt is not None and self._should_use_json_schema():
+                json_schema = prompt.get("json_schema")
+                if json_schema is not None:
+                    return {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": JSON_SCHEMA_RESPONSE_NAME,
+                            "schema": json_schema,
+                            "strict": True,
+                        },
+                    }
+                if self.use_json_schema and "json_schema" not in prompt:
+                    raise InvalidLLMInputError(
+                        "use_json_schema=True needs every prompt to carry a "
+                        "json_schema, and this one has none. Give the prompt "
+                        "template set that built it a json_schema, or leave "
+                        "use_json_schema as None to send a schema only when a "
+                        "prompt has one."
+                    )
+
+            if self._should_use_json_object():
+                return {"type": "json_object"}
+
+            return None
+
+        def _may_retry_without_json_schema(self, kwargs: dict) -> bool:
+            """
+            Whether a request the provider turned down should be sent again without
+            its schema. Only one that carried a schema this namer chose to send:
+            ``use_json_schema=True`` asks for the failure instead.
+            """
+            response_format = kwargs.get("response_format")
+            return (
+                self.use_json_schema is None
+                and isinstance(response_format, dict)
+                and response_format.get("type") == "json_schema"
+            )
+
+        def _report_json_schema_fallback(self, error: Exception) -> None:
+            logger.info(
+                "%s turned down a request that carried a JSON schema (%s), and "
+                "accepted it without one.",
+                self.model,
+                type(error).__name__,
+            )
+            if self._warned_of_json_schema_fallback:
+                return
+
+            self._warned_of_json_schema_fallback = True
+            warn(
+                f"{self.model} turned down a request that carried a prompt's JSON "
+                f"schema, then accepted the same request without it. Any prompt this "
+                f"happens to is sent without its schema, and this warning is shown "
+                f"once. Pass use_json_schema=False to stop sending schemas, or "
+                f"use_json_schema=True to raise instead. The provider said: "
+                f"{type(error).__name__}: {str(error)[:300]}"
+            )
+
+    class LiteLLMNamer(_LiteLLMResponseFormat, LLMWrapper):
         """
         Provides access to any LLM supported by LiteLLM using a unified interface.
         LiteLLM supports 100+ providers including OpenAI, Anthropic, Cohere, HuggingFace,
@@ -1756,7 +1961,25 @@ try:
             Whether to request JSON object output via response_format={"type": "json_object"}.
             If None (default), support is detected automatically by check if response_format is supported
             for the specified model. Set to True to force JSON object mode, or False to
-            disable it.
+            disable it. Setting it either way also stops JSON schemas from being
+            detected (see use_json_schema), which is how the wrapper behaved before
+            prompts carried schemas.
+
+        use_json_schema: bool, optional
+            Whether to send the JSON schema each prompt carries, via
+            response_format={"type": "json_schema", ...}, so that the provider holds the
+            response to it. If None (default) and use_json_object is None too, the
+            schema is sent when litellm reports that the model supports response
+            schemas, and JSON object output is used otherwise. A provider can still
+            turn down a schema; that request is then sent again without it, with a
+            warning the first time. Set to True to send the schema whatever litellm
+            reports. A prompt with no schema is then an error, and so is a schema the
+            provider turns down. Set to False to never send a schema. Setting both
+            this and use_json_object to True is an error.
+
+            litellm can also check each response against the schema on the client,
+            with ``litellm.enable_json_schema_validation = True``. That setting
+            applies to the whole process, so this wrapper leaves it to you.
 
         disable_system_prompts: bool, False
             Set to True to override to use plain calls instead of system prompts.
@@ -1803,6 +2026,13 @@ try:
 
         use_json_object: bool
             Whether response_format={"type": "json_object"} will be sent.
+
+        use_json_schema: bool
+            Whether the JSON schema a prompt carries will be sent.
+
+        supports_json_schema: bool
+            Whether this namer sends the JSON schema a prompt carries, given
+            use_json_schema, use_json_object and what litellm reports for the model.
         """
 
         FAIL_FAST_EXCEPTIONS = (
@@ -1827,6 +2057,7 @@ try:
             temperature_override: float | None = None,
             provider_kwargs: dict[str, Any] | None = None,
             callback: DebugCallback | None = None,
+            use_json_schema: bool | None = None,
         ):
 
             self.api_key = api_key
@@ -1838,8 +2069,7 @@ try:
             self.extra_prompting = (
                 "\n\n" + llm_specific_instructions if llm_specific_instructions else ""
             )
-            self.use_json_object = use_json_object  # set by user
-            self._resolved_use_json_object: bool | None = None  # set internally
+            self._set_response_format_options(use_json_object, use_json_schema)
             self.disable_system_prompts = disable_system_prompts
             self._system_prompt_capability: bool | None = None
             self.max_tokens_topic_name = max_tokens_topic_name
@@ -1913,6 +2143,7 @@ try:
             messages,
             temperature: float,
             max_tokens: int,
+            prompt: Dict[str, Any] | None = None,
         ) -> dict:
             kwargs = dict(self.provider_kwargs)
             kwargs.update(
@@ -1929,8 +2160,9 @@ try:
             if self.api_base is not None:
                 kwargs["api_base"] = self.api_base
 
-            if self._should_use_json_object():
-                kwargs["response_format"] = {"type": "json_object"}
+            response_format = self._response_format(prompt)
+            if response_format is not None:
+                kwargs["response_format"] = response_format
 
             return kwargs
 
@@ -1939,14 +2171,30 @@ try:
             messages,
             temperature: float,
             max_tokens: int,
+            prompt: Dict[str, Any] | None = None,
         ) -> str:
-            response = litellm.completion(
-                **self._provider_kwargs(
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
+            kwargs = self._provider_kwargs(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                prompt=prompt,
             )
+            try:
+                response = litellm.completion(**kwargs)
+            except self.REJECTED_REQUEST_EXCEPTIONS as error:
+                if not self._may_retry_without_json_schema(kwargs):
+                    raise
+                # The provider turned down a request that carried the prompt's
+                # schema. The error does not say in any dependable way whether the
+                # schema is why, so send the same request without it and find out.
+                response = litellm.completion(
+                    **self._provider_kwargs(
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
+                )
+                self._report_json_schema_fallback(error)
             return response.choices[0].message.content
 
         def _call_llm(
@@ -1966,6 +2214,7 @@ try:
                 ],
                 temperature=effective_temperature,
                 max_tokens=max_tokens,
+                prompt=prompt,
             )
 
         def _call_llm_with_system_prompt(
@@ -1994,6 +2243,7 @@ try:
                     messages=messages,
                     temperature=effective_temperature,
                     max_tokens=max_tokens,
+                    prompt=prompt,
                 )
                 if self._system_prompt_capability is None:
                     self._system_prompt_capability = True
@@ -2014,9 +2264,10 @@ try:
                     messages=self._flatten_system_into_user(system_prompt, user_prompt),
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    prompt=prompt,
                 )
 
-    class AsyncLiteLLMNamer(AsyncLLMWrapper):
+    class AsyncLiteLLMNamer(_LiteLLMResponseFormat, AsyncLLMWrapper):
         """
         Provides access to any LLM supported by LiteLLM with asynchronous support.
         This allows for concurrent processing of multiple prompts across 100+ providers
@@ -2065,7 +2316,25 @@ try:
             Whether to request JSON object output via response_format={"type": "json_object"}.
             If None (default), support is detected automatically by check if response_format is supported
             for the specified model. Set to True to force JSON object mode, or False to
-            disable it.
+            disable it. Setting it either way also stops JSON schemas from being
+            detected (see use_json_schema), which is how the wrapper behaved before
+            prompts carried schemas.
+
+        use_json_schema: bool, optional
+            Whether to send the JSON schema each prompt carries, via
+            response_format={"type": "json_schema", ...}, so that the provider holds the
+            response to it. If None (default) and use_json_object is None too, the
+            schema is sent when litellm reports that the model supports response
+            schemas, and JSON object output is used otherwise. A provider can still
+            turn down a schema; that request is then sent again without it, with a
+            warning the first time. Set to True to send the schema whatever litellm
+            reports. A prompt with no schema is then an error, and so is a schema the
+            provider turns down. Set to False to never send a schema. Setting both
+            this and use_json_object to True is an error.
+
+            litellm can also check each response against the schema on the client,
+            with ``litellm.enable_json_schema_validation = True``. That setting
+            applies to the whole process, so this wrapper leaves it to you.
 
         max_tokens_topic_name: int, optional
             Default maximum number of tokens for topic name generation. Default is 128.
@@ -2104,6 +2373,16 @@ try:
 
         max_tokens_cluster_names: int
             Default maximum tokens for cluster name generation.
+
+        use_json_object: bool
+            Whether response_format={"type": "json_object"} will be sent.
+
+        use_json_schema: bool
+            Whether the JSON schema a prompt carries will be sent.
+
+        supports_json_schema: bool
+            Whether this namer sends the JSON schema a prompt carries, given
+            use_json_schema, use_json_object and what litellm reports for the model.
         """
 
         FAIL_FAST_EXCEPTIONS = (
@@ -2129,6 +2408,7 @@ try:
             temperature_override: float | None = None,
             provider_kwargs: dict[str, Any] | None = None,
             callback: DebugCallback | None = None,
+            use_json_schema: bool | None = None,
         ):
 
             self.api_key = api_key
@@ -2144,8 +2424,7 @@ try:
             self._semaphores = weakref.WeakKeyDictionary()
             logger.debug("Initialized loop-local semaphore support")
 
-            self.use_json_object = use_json_object
-            self._resolved_use_json_object: bool | None = None
+            self._set_response_format_options(use_json_object, use_json_schema)
             self.disable_system_prompts = disable_system_prompts
             self._system_prompt_capability: bool | None = None
             self.max_tokens_topic_name = max_tokens_topic_name
@@ -2214,6 +2493,7 @@ try:
             messages,
             temperature: float,
             max_tokens: int,
+            prompt: Dict[str, Any] | None = None,
         ) -> dict:
             kwargs = dict(self.provider_kwargs)
             kwargs.update(
@@ -2231,8 +2511,9 @@ try:
             if self.api_base is not None:
                 kwargs["api_base"] = self.api_base
 
-            if self._should_use_json_object():
-                kwargs["response_format"] = {"type": "json_object"}
+            response_format = self._response_format(prompt)
+            if response_format is not None:
+                kwargs["response_format"] = response_format
 
             return kwargs
 
@@ -2241,15 +2522,32 @@ try:
             messages,
             temperature: float,
             max_tokens: int,
+            prompt: Dict[str, Any] | None = None,
         ) -> str:
+            kwargs = self._provider_kwargs(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                prompt=prompt,
+            )
             async with self._get_semaphore():
-                response = await litellm.acompletion(
-                    **self._provider_kwargs(
-                        messages=messages,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
+                try:
+                    response = await litellm.acompletion(**kwargs)
+                except self.REJECTED_REQUEST_EXCEPTIONS as error:
+                    if not self._may_retry_without_json_schema(kwargs):
+                        raise
+                    # The provider turned down a request that carried the prompt's
+                    # schema. The error does not say in any dependable way whether
+                    # the schema is why, so send the same request without it and
+                    # find out.
+                    response = await litellm.acompletion(
+                        **self._provider_kwargs(
+                            messages=messages,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                        )
                     )
-                )
+                    self._report_json_schema_fallback(error)
             return response.choices[0].message.content
 
         async def _call_single_llm(
@@ -2272,6 +2570,7 @@ try:
                 ],
                 temperature=effective_temperature,
                 max_tokens=max_tokens,
+                prompt=prompt,
             )
 
         async def _call_single_llm_with_system(
@@ -2301,6 +2600,7 @@ try:
                     messages=messages,
                     temperature=effective_temperature,
                     max_tokens=max_tokens,
+                    prompt=prompt,
                 )
                 if self._system_prompt_capability is None:
                     self._system_prompt_capability = True
@@ -2321,6 +2621,7 @@ try:
                     messages=self._flatten_system_into_user(system_prompt, user_prompt),
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    prompt=prompt,
                 )
 
         async def close(self):
@@ -2349,6 +2650,8 @@ def AnthropicNamer(
     temperature_override: float | None = None,
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
+    use_json_object: bool | None = None,
+    use_json_schema: bool | None = None,
 ) -> LiteLLMNamer:
     """
     Create a LiteLLMNamer configured for Anthropic with convenient defaults for
@@ -2393,6 +2696,17 @@ def AnthropicNamer(
         Optional callback function for observability. Called on each LLM
         request and response with a structured payload. Useful for logging,
         debugging, or recording prompts and responses to a file.
+    use_json_object : bool, optional
+        Request JSON object output via response_format. If None (default),
+        support is detected automatically for the selected model. Set to True or
+        False to force it on or off, which also stops JSON schemas from being
+        detected (see ``use_json_schema``).
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -2422,7 +2736,8 @@ def AnthropicNamer(
         model=_anthropic_model(model),
         api_key=api_key,
         api_base=api_base,
-        use_json_object=True,
+        use_json_object=use_json_object,
+        use_json_schema=use_json_schema,
         disable_system_prompts=False,
         llm_specific_instructions=llm_specific_instructions,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -2444,6 +2759,8 @@ def AsyncAnthropicNamer(
     temperature_override: float | None = None,
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
+    use_json_object: bool | None = None,
+    use_json_schema: bool | None = None,
 ) -> AsyncLiteLLMNamer:
     """
     Create an AsyncLiteLLMNamer configured for Anthropic with convenient defaults.
@@ -2487,6 +2804,17 @@ def AsyncAnthropicNamer(
         Optional callback function for observability. Called on each LLM
         request and response with a structured payload. Useful for logging,
         debugging, or recording prompts and responses to a file.
+    use_json_object : bool, optional
+        Request JSON object output via response_format. If None (default),
+        support is detected automatically for the selected model. Set to True or
+        False to force it on or off, which also stops JSON schemas from being
+        detected (see ``use_json_schema``).
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -2517,7 +2845,8 @@ def AsyncAnthropicNamer(
         api_key=api_key,
         api_base=api_base,
         disable_system_prompts=False,
-        use_json_object=True,
+        use_json_object=use_json_object,
+        use_json_schema=use_json_schema,
         llm_specific_instructions=llm_specific_instructions,
         max_concurrent_requests=max_concurrent_requests,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -2575,6 +2904,7 @@ def CohereNamer(
     callback: DebugCallback | None = None,
     base_url: str | None = None,  # deprecated, renamed to api_base
     httpx_client: Optional[httpx.Client] = None,  # deprecated
+    use_json_schema: bool | None = None,
 ) -> LiteLLMNamer:
     """
     Create a LiteLLMNamer configured for Cohere with convenient defaults for
@@ -2619,6 +2949,10 @@ def CohereNamer(
         Deprecated. Use ``api_base`` instead.
     httpx_client : optional
         Deprecated. Pass via ``provider_kwargs={'httpx_client': <client>}`` instead.
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. This namer turns JSON object output off, so no schema is
+        sent either unless this is set to True. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -2660,6 +2994,7 @@ def CohereNamer(
         ),
         api_base=_resolve_cohere_api_base(api_base, base_url),
         use_json_object=False,  # Cohere accepts this but the default prompts aren't strict enough to reliably produce non-empty JSON objects. Change when this is fixed.
+        use_json_schema=use_json_schema,
         disable_system_prompts=False,
         llm_specific_instructions=llm_specific_instructions,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -2683,6 +3018,7 @@ def AsyncCohereNamer(
     callback: DebugCallback | None = None,
     base_url: str = None,
     httpx_client: Optional[httpx.Client] = None,
+    use_json_schema: bool | None = None,
 ) -> AsyncLiteLLMNamer:
     """
     Create an AsyncLiteLLMNamer configured for Cohere with convenient defaults.
@@ -2730,6 +3066,10 @@ def AsyncCohereNamer(
         Deprecated. Use ``api_base`` instead.
     httpx_client : optional
         Deprecated. Pass via ``provider_kwargs={'httpx_client': <client>}`` instead.
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. This namer turns JSON object output off, so no schema is
+        sent either unless this is set to True. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -2772,6 +3112,7 @@ def AsyncCohereNamer(
         api_base=_resolve_cohere_api_base(api_base, base_url),
         disable_system_prompts=False,
         use_json_object=False,  # Cohere accepts this but the default prompts aren't strict enough to reliably produce non-empty JSON objects. Change when this is fixed.
+        use_json_schema=use_json_schema,
         llm_specific_instructions=llm_specific_instructions,
         max_concurrent_requests=max_concurrent_requests,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -2792,6 +3133,7 @@ def TogetherNamer(
     temperature_override: float | None = None,
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
+    use_json_schema: bool | None = None,
 ) -> LiteLLMNamer:
     """
     Deprecated. Use LiteLLMNamer(model="together_ai/<model_name>") instead.
@@ -2827,6 +3169,12 @@ def TogetherNamer(
         Optional callback function for observability. Called on each LLM
         request and response with a structured payload. Useful for logging,
         debugging, or recording prompts and responses to a file.
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -2870,6 +3218,7 @@ def TogetherNamer(
         temperature_override=temperature_override,
         provider_kwargs=provider_kwargs,
         callback=callback,
+        use_json_schema=use_json_schema,
     )
 
 
@@ -2884,6 +3233,7 @@ def AsyncTogether(
     temperature_override: float | None = None,
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
+    use_json_schema: bool | None = None,
 ) -> AsyncLiteLLMNamer:
     """
     Deprecated. Use AsyncLiteLLMNamer(model="together_ai/<model_name>") instead.
@@ -2923,6 +3273,12 @@ def AsyncTogether(
         Optional callback function for observability. Called on each LLM
         request and response with a structured payload. Useful for logging,
         debugging, or recording prompts and responses to a file.
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -2968,6 +3324,7 @@ def AsyncTogether(
         temperature_override=temperature_override,
         provider_kwargs=provider_kwargs,
         callback=callback,
+        use_json_schema=use_json_schema,
     )
 
 
@@ -3989,6 +4346,7 @@ def OllamaNamer(
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
     host: str | None = None,  # deprecated, renamed to api_base
+    use_json_schema: bool | None = None,
 ) -> LiteLLMNamer:
     """
     Convenience wrapper for a LiteLLMNamer configured for local Ollama use.
@@ -4027,6 +4385,12 @@ def OllamaNamer(
         debugging, or recording prompts and responses to a file.
     host : str, optional
         Deprecated. Use ``api_base`` instead.
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -4066,6 +4430,7 @@ def OllamaNamer(
         temperature_override=temperature_override,
         provider_kwargs=provider_kwargs,
         callback=callback,
+        use_json_schema=use_json_schema,
     )
 
 
@@ -4081,6 +4446,7 @@ def AsyncOllamaNamer(
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
     host: str | None = None,  # deprecated, renamed to api_base
+    use_json_schema: bool | None = None,
 ) -> AsyncLiteLLMNamer:
     """
     Convenience wrapper for a AsyncLiteLLMNamer configured for local Ollama use.
@@ -4122,6 +4488,12 @@ def AsyncOllamaNamer(
         debugging, or recording prompts and responses to a file.
     host : str, optional
         Deprecated. Use ``api_base`` instead.
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -4161,6 +4533,7 @@ def AsyncOllamaNamer(
         temperature_override=temperature_override,
         provider_kwargs=provider_kwargs,
         callback=callback,
+        use_json_schema=use_json_schema,
     )
 
 
@@ -4192,6 +4565,8 @@ def OpenAINamer(
     callback: DebugCallback | None = None,
     base_url: str | None = None,  # deprecated, renamed to api_base
     http_client: "httpx.Client | None" = None,  # deprecated, pass via provider_kwargs instead
+    use_json_object: bool | None = None,
+    use_json_schema: bool | None = None,
 ) -> LiteLLMNamer:
     """
     Create a LiteLLMNamer configured for OpenAI.
@@ -4214,8 +4589,15 @@ def OpenAINamer(
         Default is the standard OpenAI endpoint.
     use_json_object : bool, optional
         Request JSON object output via response_format. If None (default),
-        support is detected automatically for the selected model. Set to False
-        to disable if your model doesn't support it.
+        support is detected automatically for the selected model. Set to True or
+        False to force it on or off, which also stops JSON schemas from being
+        detected (see ``use_json_schema``).
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
     llm_specific_instructions : str, optional
         Additional instructions appended to every prompt. This can be used to provide
         model-specific instructions or context that may help improve the quality of the generated text.
@@ -4287,7 +4669,8 @@ def OpenAINamer(
         model=_openai_model(model),
         api_key=api_key,
         api_base=api_base,
-        use_json_object=True,
+        use_json_object=use_json_object,
+        use_json_schema=use_json_schema,
         disable_system_prompts=False,
         llm_specific_instructions=llm_specific_instructions,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -4311,6 +4694,8 @@ def AsyncOpenAINamer(
     callback: DebugCallback | None = None,
     base_url: str | None = None,  # deprecated, renamed to api_base
     organization: str | None = None,  # deprecated, pass via provider_kwargs instead
+    use_json_object: bool | None = None,
+    use_json_schema: bool | None = None,
 ) -> AsyncLiteLLMNamer:
     """
     Create an AsyncLiteLLMNamer configured for OpenAI.
@@ -4333,8 +4718,15 @@ def AsyncOpenAINamer(
         Default is the standard OpenAI endpoint.
     use_json_object : bool, optional
         Request JSON object output via response_format. If None (default),
-        support is detected automatically for the selected model. Set to False
-        to disable if your model doesn't support it.
+        support is detected automatically for the selected model. Set to True or
+        False to force it on or off, which also stops JSON schemas from being
+        detected (see ``use_json_schema``).
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
     llm_specific_instructions : str, optional
         Additional instructions appended to every prompt. This can be used to provide
         model-specific instructions or context that may help improve the quality of the generated text.
@@ -4409,7 +4801,8 @@ def AsyncOpenAINamer(
         api_key=api_key,
         api_base=api_base,
         disable_system_prompts=False,
-        use_json_object=True,
+        use_json_object=use_json_object,
+        use_json_schema=use_json_schema,
         llm_specific_instructions=llm_specific_instructions,
         max_concurrent_requests=max_concurrent_requests,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -4431,6 +4824,8 @@ def AzureAINamer(
     temperature_override: float | None = None,
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
+    use_json_object: bool | None = None,
+    use_json_schema: bool | None = None,
 ) -> LiteLLMNamer:
     """
         Create a LiteLLMNamer configured for Azure AI.
@@ -4472,6 +4867,17 @@ def AzureAINamer(
         Optional callback function for observability. Called on each LLM
         request and response with a structured payload. Useful for logging,
         debugging, or recording prompts and responses to a file.
+    use_json_object : bool, optional
+        Request JSON object output via response_format. If None (default),
+        support is detected automatically for the selected model. Set to True or
+        False to force it on or off, which also stops JSON schemas from being
+        detected (see ``use_json_schema``).
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -4497,7 +4903,8 @@ def AzureAINamer(
             api_key=api_key, env_new="AZURE_AI_API_KEY", env_legacy="AZURE_API_KEY"
         ),
         api_base=resolved_endpoint,
-        use_json_object=True,
+        use_json_object=use_json_object,
+        use_json_schema=use_json_schema,
         disable_system_prompts=False,
         llm_specific_instructions=llm_specific_instructions,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -4520,6 +4927,8 @@ def AsyncAzureAINamer(
     temperature_override: float | None = None,
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
+    use_json_object: bool | None = None,
+    use_json_schema: bool | None = None,
 ) -> AsyncLiteLLMNamer:
     """
     Create a LiteLLMNamer configured for Azure AI.
@@ -4566,6 +4975,17 @@ def AsyncAzureAINamer(
         Optional callback function for observability. Called on each LLM
         request and response with a structured payload. Useful for logging,
         debugging, or recording prompts and responses to a file.
+    use_json_object : bool, optional
+        Request JSON object output via response_format. If None (default),
+        support is detected automatically for the selected model. Set to True or
+        False to force it on or off, which also stops JSON schemas from being
+        detected (see ``use_json_schema``).
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -4591,7 +5011,8 @@ def AsyncAzureAINamer(
         ),
         api_base=resolved_endpoint,
         disable_system_prompts=False,
-        use_json_object=True,
+        use_json_object=use_json_object,
+        use_json_schema=use_json_schema,
         llm_specific_instructions=llm_specific_instructions,
         max_concurrent_requests=max_concurrent_requests,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -4886,6 +5307,8 @@ def GoogleGeminiNamer(
     temperature_override: float | None = None,
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
+    use_json_object: bool | None = None,
+    use_json_schema: bool | None = None,
 ) -> LiteLLMNamer:
     """
     GoogleGeminiNamer is deprecated and will be removed in a future release. Use LiteLLMNamer(model='gemini/<model_name>') directly instead.
@@ -4921,6 +5344,17 @@ def GoogleGeminiNamer(
         Optional callback function for observability. Called on each LLM
         request and response with a structured payload. Useful for logging,
         debugging, or recording prompts and responses to a file.
+    use_json_object : bool, optional
+        Request JSON object output via response_format. If None (default),
+        support is detected automatically for the selected model. Set to True or
+        False to force it on or off, which also stops JSON schemas from being
+        detected (see ``use_json_schema``).
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -4960,7 +5394,8 @@ def GoogleGeminiNamer(
             api_key=api_key, env_new="GEMINI_API_KEY", env_legacy="GOOGLE_API_KEY"
         ),
         api_base=api_base,
-        use_json_object=True,
+        use_json_object=use_json_object,
+        use_json_schema=use_json_schema,
         disable_system_prompts=False,
         llm_specific_instructions=llm_specific_instructions,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -4982,6 +5417,8 @@ def AsyncGoogleGeminiNamer(
     temperature_override: float | None = None,
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
+    use_json_object: bool | None = None,
+    use_json_schema: bool | None = None,
 ) -> AsyncLiteLLMNamer:
     """
     AsyncGoogleGeminiNamer is deprecated and will be removed in a future release. Use AsyncLiteLLMNamer(model='gemini/<model_name>') directly instead.
@@ -5019,6 +5456,17 @@ def AsyncGoogleGeminiNamer(
         Optional callback function for observability. Called on each LLM
         request and response with a structured payload. Useful for logging,
         debugging, or recording prompts and responses to a file.
+    use_json_object : bool, optional
+        Request JSON object output via response_format. If None (default),
+        support is detected automatically for the selected model. Set to True or
+        False to force it on or off, which also stops JSON schemas from being
+        detected (see ``use_json_schema``).
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. If None (default), the schema is sent when the selected
+        model supports response schemas, and JSON object output is used
+        otherwise. Set to True to send it whatever is detected, or False to never
+        send it. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -5059,7 +5507,8 @@ def AsyncGoogleGeminiNamer(
         ),
         api_base=api_base,
         disable_system_prompts=False,
-        use_json_object=True,
+        use_json_object=use_json_object,
+        use_json_schema=use_json_schema,
         llm_specific_instructions=llm_specific_instructions,
         max_concurrent_requests=max_concurrent_requests,
         max_tokens_topic_name=max_tokens_topic_name,
@@ -5115,6 +5564,7 @@ def ReplicateNamer(
     provider_kwargs: dict[str, Any] | None = None,
     callback: DebugCallback | None = None,
     api_token: str = None,
+    use_json_schema: bool | None = None,
 ) -> LiteLLMNamer:
     """
     Deprecated. Use LiteLLMNamer(model="replicate/<model>") directly instead.
@@ -5151,6 +5601,10 @@ def ReplicateNamer(
         debugging, or recording prompts and responses to a file.
     api_token : str, optional
         Deprecated alias for api_key. Use api_key instead.
+    use_json_schema : bool, optional
+        Send the JSON schema each prompt carries, so that the provider holds the
+        response to it. This namer turns JSON object output off, so no schema is
+        sent either unless this is set to True. See LiteLLMNamer for the details.
 
     Returns
     -------
@@ -5181,6 +5635,7 @@ def ReplicateNamer(
         api_key=_resolve_replicate_api_key(api_key=api_key, api_token=api_token),
         api_base=api_base,
         use_json_object=False,  # Replicate's API does not support this
+        use_json_schema=use_json_schema,
         llm_specific_instructions=llm_specific_instructions,
         max_tokens_topic_name=max_tokens_topic_name,
         max_tokens_cluster_names=max_tokens_cluster_names,

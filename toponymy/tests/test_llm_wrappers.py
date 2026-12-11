@@ -295,7 +295,6 @@ def test_anthropic_namer_default():
     namer = AnthropicNamer(api_key="dummy")
 
     assert namer.model == "anthropic/claude-haiku-4-5-20251001"
-    assert namer.use_json_object is True
     assert namer.disable_system_prompts is False
 
 
@@ -336,7 +335,6 @@ def test_openai_namer_default():
     namer = OpenAINamer(api_key="dummy")
 
     assert namer.model == "openai/gpt-4o-mini"
-    assert namer.use_json_object is True
     assert namer.disable_system_prompts is False
 
 
@@ -558,7 +556,6 @@ def test_gemini_namer_default():
     namer = GoogleGeminiNamer(api_key="dummy")
 
     assert namer.model == "gemini/gemini-2.5-flash-lite"
-    assert namer.use_json_object is True
     assert namer.disable_system_prompts is False
 
 
