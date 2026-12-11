@@ -1,5 +1,4 @@
 import json
-import zlib
 
 import numpy as np
 import pytest
@@ -14,32 +13,7 @@ from toponymy.encoder_signature import (
     compare_signatures,
     compute_signature,
 )
-
-
-class SeededEncoder:
-    """Embeds each text as a random vector seeded by the salt and the text."""
-
-    def __init__(self, salt="", dimension=64, noise=0.0):
-        self.salt = salt
-        self.dimension = dimension
-        self.noise = noise
-        self.calls = []
-
-    def encode(self, texts, show_progress_bar=None):
-        self.calls.append((list(texts), show_progress_bar))
-        vectors = np.array(
-            [
-                np.random.default_rng(zlib.crc32((self.salt + text).encode())).normal(
-                    size=self.dimension
-                )
-                for text in texts
-            ]
-        )
-        if self.noise:
-            vectors += np.random.default_rng(0).normal(
-                scale=self.noise, size=vectors.shape
-            )
-        return vectors
+from toponymy.tests.helpers.seeded_encoder import SeededEncoder
 
 
 def test_the_same_encoder_matches_itself():
