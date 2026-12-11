@@ -4,7 +4,16 @@ import numpy as np
 import pytest
 from sklearn.exceptions import NotFittedError
 
-from toponymy.annotation import Store, Executor, NodeId
+from toponymy.annotation import (
+    CorpusEntry,
+    CorpusInput,
+    EntryState,
+    Executor,
+    NodeId,
+    parse_annotator_input_specs,
+    Store,
+)
+
 from toponymy.keyphrases import (
     BM25KeyphraseAnnotator,
     CentralKeyphraseAnnotator,
@@ -15,16 +24,7 @@ from toponymy.keyphrases import (
     central_keyphrases,
     information_weighted_keyphrases,
     submodular_selection_information_keyphrases,
-)
-
-# Chosen so that on this data, leaving any one at its default changes the keyphrases
-PARAMS = dict(
-    n_keyphrases=8,
-    prior_strength=0.5,
-    weight_power=1.0,
-    max_alpha=0.8,
-    min_alpha=0.4,
-    alpha_tolerance=0.2,
+    KeyphraseVectorProducer,
 )
 
 
@@ -38,8 +38,21 @@ def fitted_clusterer(clusterer, clusterable_vectors, object_vectors):
 
 
 @pytest.fixture
-def store(fitted_clusterer):
-    return Store.from_clusterer(fitted_clusterer)
+def corpus(all_sentences, embedder):
+    """The keyphrase corpus, produced once for the module."""
+    built = KeyphraseBuilder(n_jobs=1).produce(objects=all_sentences)
+    vectors = KeyphraseVectorProducer(embedder).produce(
+        keyphrase_list=built["keyphrase_list"]
+    )
+    return {**built, **vectors}
+
+
+@pytest.fixture
+def store(fitted_clusterer, corpus):
+    store = Store.from_clusterer(fitted_clusterer)
+    for name, value in corpus.items():
+        store.add(CorpusEntry(name, value))
+    return store
 
 
 @pytest.fixture
@@ -59,352 +72,26 @@ def builder_without_vectors(all_sentences):
     return KeyphraseBuilder(n_jobs=1).fit(all_sentences)
 
 
-def legacy_keyphrases(layers, builder, embedder):
+def legacy_keyphrases(function, layers, corpus, embedder, **params):
     # Legacy shares one vectors array across layers and embeds into it
-    vectors = builder.keyphrase_vectors_.copy()
+    vectors = corpus["keyphrase_vectors"].copy()
     return [
-        information_weighted_keyphrases(
+        function(
             layer.cluster_labels,
-            builder.object_x_keyphrase_matrix_,
-            builder.keyphrase_list_,
+            corpus["object_x_keyphrase_matrix"],
+            corpus["keyphrase_list"],
             vectors,
             embedder,
-            **PARAMS,
+            **params,
         )
         for layer in layers
     ]
 
 
-@pytest.mark.parametrize("builder_name", ["builder", "builder_with_missing_vectors"])
-def test_annotator_matches_legacy_information_weighted_keyphrases(
-    builder_name, request, embedder, store, fitted_clusterer
-):
-    builder = request.getfixturevalue(builder_name)
-    annotator = InformationWeightedKeyphraseAnnotator(builder, embedder, **PARAMS)
-
-    Executor(store).run(annotator)
-
-    expected = legacy_keyphrases(fitted_clusterer.cluster_layers_, builder, embedder)
-    actual = [
-        [store.keyphrases[n] for n in store.tree.layer(layer_id)]
-        for layer_id in range(len(expected))
-    ]
-    assert_plain_keyphrase_lists(actual)
-    assert actual == expected
-
-
-def test_annotator_embeds_missing_vectors_into_its_own_copy(
-    builder_with_missing_vectors, embedder, store
-):
-    builder = builder_with_missing_vectors
-    before = builder.keyphrase_vectors_.copy()
-    annotator = InformationWeightedKeyphraseAnnotator(builder, embedder)
-
-    Executor(store).run(annotator)
-
-    np.testing.assert_array_equal(builder.keyphrase_vectors_, before)
-    assert not np.array_equal(annotator.keyphrase_vectors, before)
-
-
-def test_annotator_selects_n_keyphrases_for_each_node(builder, embedder, store):
-    annotator = InformationWeightedKeyphraseAnnotator(builder, embedder, n_keyphrases=3)
-
-    Executor(store).run(annotator)
-
-    assert max(len(keyphrases) for keyphrases in store.keyphrases.values()) == 3
-
-
-def test_annotator_requires_a_fitted_builder():
-    with pytest.raises(NotFittedError):
-        InformationWeightedKeyphraseAnnotator(KeyphraseBuilder())
-
-
-def test_annotate_rejects_indices_beyond_the_keyphrase_matrix(builder):
-    annotator = InformationWeightedKeyphraseAnnotator(builder)
-    n_objects = builder.object_x_keyphrase_matrix_.shape[0]
-    indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.array([n_objects])}
-
-    with pytest.raises(ValueError, match="same corpus"):
-        annotator.annotate(tuple(indices), cluster_object_indices=indices)
-
-
-def test_annotate_needs_two_nodes_with_objects(builder):
-    annotator = InformationWeightedKeyphraseAnnotator(builder)
-    indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.array([], dtype=int)}
-
-    with pytest.raises(ValueError, match="at least two nodes"):
-        annotator.annotate(tuple(indices), cluster_object_indices=indices)
-
-
-def test_annotator_needs_an_embedding_model_if_the_builder_has_no_vectors(
-    builder_without_vectors,
-):
-    with pytest.raises(ValueError, match="no keyphrase vectors"):
-        InformationWeightedKeyphraseAnnotator(builder_without_vectors)
-
-
-def test_annotator_embeds_the_keyphrases_if_the_builder_has_no_vectors(
-    builder_without_vectors, embedder
-):
-    annotator = InformationWeightedKeyphraseAnnotator(builder_without_vectors, embedder)
-
-    n_keyphrases = len(builder_without_vectors.keyphrase_list_)
-    assert annotator.keyphrase_vectors.shape[0] == n_keyphrases
-
-
-def test_annotator_rejects_a_partial_layer(builder, store):
-    annotator = InformationWeightedKeyphraseAnnotator(builder)
-    first = next(iter(store.tree.layer(0)))
-
-    with pytest.raises(ValueError, match="only partly selected"):
-        Executor(store).run(annotator, nodes=[first])
-
-
-CENTRAL_PARAMS = dict(n_keyphrases=8, diversify_alpha=0.6)
-
-
-def legacy_central_keyphrases(layers, builder, embedder):
-    vectors = builder.keyphrase_vectors_.copy()
+def stored_keyphrases(store, n_layers):
     return [
-        central_keyphrases(
-            layer.cluster_labels,
-            builder.object_x_keyphrase_matrix_,
-            builder.keyphrase_list_,
-            vectors,
-            embedder,
-            **CENTRAL_PARAMS,
-        )
-        for layer in layers
-    ]
-
-
-@pytest.mark.parametrize("builder_name", ["builder", "builder_with_missing_vectors"])
-def test_central_annotator_matches_legacy_central_keyphrases(
-    builder_name, request, embedder, store, fitted_clusterer
-):
-    builder = request.getfixturevalue(builder_name)
-    annotator = CentralKeyphraseAnnotator(builder, embedder, **CENTRAL_PARAMS)
-
-    Executor(store).run(annotator)
-
-    expected = legacy_central_keyphrases(
-        fitted_clusterer.cluster_layers_, builder, embedder
-    )
-    actual = [
-        [store.keyphrases[n] for n in store.tree.layer(layer_id)]
-        for layer_id in range(len(expected))
-    ]
-    assert_plain_keyphrase_lists(actual)
-    assert actual == expected
-
-
-def test_central_annotator_embeds_missing_vectors_into_its_own_copy(
-    builder_with_missing_vectors, embedder, store
-):
-    builder = builder_with_missing_vectors
-    before = builder.keyphrase_vectors_.copy()
-    annotator = CentralKeyphraseAnnotator(builder, embedder)
-
-    Executor(store).run(annotator)
-
-    np.testing.assert_array_equal(builder.keyphrase_vectors_, before)
-    assert not np.array_equal(annotator.keyphrase_vectors, before)
-
-
-def test_central_annotator_selects_n_keyphrases_for_each_node(builder, embedder, store):
-    annotator = CentralKeyphraseAnnotator(builder, embedder, n_keyphrases=3)
-
-    failures = Executor(store).run(annotator)
-
-    assert failures == {}
-    assert max(len(keyphrases) for keyphrases in store.keyphrases.values()) == 3
-
-
-def test_central_annotator_requires_a_fitted_builder():
-    with pytest.raises(NotFittedError):
-        CentralKeyphraseAnnotator(KeyphraseBuilder())
-
-
-def test_central_annotate_rejects_indices_beyond_the_keyphrase_matrix(builder):
-    annotator = CentralKeyphraseAnnotator(builder)
-    n_objects = builder.object_x_keyphrase_matrix_.shape[0]
-    indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.array([n_objects])}
-
-    with pytest.raises(ValueError, match="same corpus"):
-        annotator.annotate(tuple(indices), cluster_object_indices=indices)
-
-
-def test_central_annotate_rejects_a_node_without_objects(builder):
-    annotator = CentralKeyphraseAnnotator(builder)
-    indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.array([], dtype=int)}
-
-    with pytest.raises(ValueError, match="no objects"):
-        annotator.annotate(tuple(indices), cluster_object_indices=indices)
-
-
-def test_central_annotator_needs_an_embedding_model_if_the_builder_has_no_vectors(
-    builder_without_vectors,
-):
-    with pytest.raises(ValueError, match="no keyphrase vectors"):
-        CentralKeyphraseAnnotator(builder_without_vectors)
-
-
-def test_central_annotator_embeds_the_keyphrases_if_the_builder_has_no_vectors(
-    builder_without_vectors, embedder
-):
-    annotator = CentralKeyphraseAnnotator(builder_without_vectors, embedder)
-
-    n_keyphrases = len(builder_without_vectors.keyphrase_list_)
-    assert annotator.keyphrase_vectors.shape[0] == n_keyphrases
-
-
-def test_central_annotator_rejects_a_partial_layer(builder, store):
-    annotator = CentralKeyphraseAnnotator(builder)
-    first = next(iter(store.tree.layer(0)))
-
-    with pytest.raises(ValueError, match="only partly selected"):
-        Executor(store).run(annotator, nodes=[first])
-
-
-BM25_PARAMS = dict(n_keyphrases=8, k1=1.0, b=0.3, diversify_alpha=0.6)
-
-
-def legacy_bm25_keyphrases(layers, builder, embedder):
-    vectors = builder.keyphrase_vectors_.copy()
-    return [
-        bm25_keyphrases(
-            layer.cluster_labels,
-            builder.object_x_keyphrase_matrix_,
-            builder.keyphrase_list_,
-            vectors,
-            embedder,
-            **BM25_PARAMS,
-        )
-        for layer in layers
-    ]
-
-
-@pytest.mark.parametrize("builder_name", ["builder", "builder_with_missing_vectors"])
-def test_bm25_annotator_matches_legacy_bm25_keyphrases(
-    builder_name, request, embedder, store, fitted_clusterer
-):
-    builder = request.getfixturevalue(builder_name)
-    annotator = BM25KeyphraseAnnotator(builder, embedder, **BM25_PARAMS)
-
-    Executor(store).run(annotator)
-
-    expected = legacy_bm25_keyphrases(
-        fitted_clusterer.cluster_layers_, builder, embedder
-    )
-    actual = [
-        [store.keyphrases[n] for n in store.tree.layer(layer_id)]
-        for layer_id in range(len(expected))
-    ]
-    assert_plain_keyphrase_lists(actual)
-    assert actual == expected
-
-
-def test_bm25_annotator_embeds_missing_vectors_into_its_own_copy(
-    builder_with_missing_vectors, embedder, store
-):
-    builder = builder_with_missing_vectors
-    before = builder.keyphrase_vectors_.copy()
-    annotator = BM25KeyphraseAnnotator(builder, embedder)
-
-    Executor(store).run(annotator)
-
-    np.testing.assert_array_equal(builder.keyphrase_vectors_, before)
-    assert not np.array_equal(annotator.keyphrase_vectors, before)
-
-
-def test_bm25_annotator_selects_n_keyphrases_for_each_node(builder, embedder, store):
-    annotator = BM25KeyphraseAnnotator(builder, embedder, n_keyphrases=3)
-
-    failures = Executor(store).run(annotator)
-
-    assert failures == {}
-    assert max(len(keyphrases) for keyphrases in store.keyphrases.values()) == 3
-
-
-def test_bm25_annotator_requires_a_fitted_builder():
-    with pytest.raises(NotFittedError):
-        BM25KeyphraseAnnotator(KeyphraseBuilder())
-
-
-def test_bm25_annotate_rejects_indices_beyond_the_keyphrase_matrix(builder):
-    annotator = BM25KeyphraseAnnotator(builder)
-    n_objects = builder.object_x_keyphrase_matrix_.shape[0]
-    indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.array([n_objects])}
-
-    with pytest.raises(ValueError, match="same corpus"):
-        annotator.annotate(tuple(indices), cluster_object_indices=indices)
-
-
-def test_bm25_annotate_matches_legacy_on_a_node_without_objects(builder, embedder):
-    annotator = BM25KeyphraseAnnotator(builder, embedder, **BM25_PARAMS)
-    indices = {
-        NodeId(0, 0): np.arange(20),
-        NodeId(0, 1): np.array([], dtype=int),
-        NodeId(0, 2): np.arange(20, 40),
-    }
-    labels = np.full(builder.object_x_keyphrase_matrix_.shape[0], -1)
-    labels[:20] = 0
-    labels[20:40] = 2
-
-    result = annotator.annotate(tuple(indices), cluster_object_indices=indices)
-
-    expected = bm25_keyphrases(
-        labels,
-        builder.object_x_keyphrase_matrix_,
-        builder.keyphrase_list_,
-        builder.keyphrase_vectors_.copy(),
-        embedder,
-        **BM25_PARAMS,
-    )
-    assert expected[1] == ["No notable keyphrases"]
-    assert list(result["keyphrases"].values()) == expected
-
-
-def test_bm25_annotator_needs_an_embedding_model_if_the_builder_has_no_vectors(
-    builder_without_vectors,
-):
-    with pytest.raises(ValueError, match="no keyphrase vectors"):
-        BM25KeyphraseAnnotator(builder_without_vectors)
-
-
-def test_bm25_annotator_embeds_the_keyphrases_if_the_builder_has_no_vectors(
-    builder_without_vectors, embedder
-):
-    annotator = BM25KeyphraseAnnotator(builder_without_vectors, embedder)
-
-    n_keyphrases = len(builder_without_vectors.keyphrase_list_)
-    assert annotator.keyphrase_vectors.shape[0] == n_keyphrases
-
-
-def test_bm25_annotator_rejects_a_partial_layer(builder, store):
-    annotator = BM25KeyphraseAnnotator(builder)
-    first = next(iter(store.tree.layer(0)))
-
-    with pytest.raises(ValueError, match="only partly selected"):
-        Executor(store).run(annotator, nodes=[first])
-
-
-SUBMODULAR_PARAMS = dict(n_keyphrases=8, prior_strength=0.5, weight_power=1.0)
-
-
-def legacy_submodular_keyphrases(layers, builder, embedder, submodular_function):
-    vectors = builder.keyphrase_vectors_.copy()
-    return [
-        submodular_selection_information_keyphrases(
-            layer.cluster_labels,
-            builder.object_x_keyphrase_matrix_,
-            builder.keyphrase_list_,
-            vectors,
-            embedder,
-            submodular_function=submodular_function,
-            **SUBMODULAR_PARAMS,
-        )
-        for layer in layers
+        [store.keyphrases[node] for node in store.tree.layer(layer_id)]
+        for layer_id in range(n_layers)
     ]
 
 
@@ -419,115 +106,268 @@ def as_lists(layers_keyphrases):
     return [[list(keyphrases) for keyphrases in layer] for layer in layers_keyphrases]
 
 
-@pytest.mark.parametrize(
-    "submodular_function", SubmodularKeyphraseAnnotator.submodular_functions
+class TestKeyphraseBuilderProduce:
+    def test_matches_the_legacy_fit(self, all_sentences, corpus):
+        with pytest.warns(FutureWarning, match="produce"):
+            fitted = KeyphraseBuilder(n_jobs=1).fit(all_sentences)
+
+        assert fitted.keyphrase_list_ == corpus["keyphrase_list"]
+        difference = (
+            fitted.object_x_keyphrase_matrix_ != corpus["object_x_keyphrase_matrix"]
+        )
+        assert difference.nnz == 0
+
+    def test_sets_no_fitted_attributes(self, all_sentences):
+        builder = KeyphraseBuilder(n_jobs=1)
+
+        builder.produce(objects=all_sentences)
+
+        assert not hasattr(builder, "keyphrase_list_")
+        assert not hasattr(builder, "object_x_keyphrase_matrix_")
+
+    def test_applies_object_to_text(self, all_sentences, corpus):
+        objects = [{"text": sentence} for sentence in all_sentences]
+        builder = KeyphraseBuilder(n_jobs=1, object_to_text=lambda o: o["text"])
+
+        produced = builder.produce(objects=objects)
+
+        assert produced["keyphrase_list"] == corpus["keyphrase_list"]
+
+
+class TestKeyphraseVectorProducer:
+    def test_embeds_every_keyphrase_in_order(self, corpus, embedder):
+        expected = embedder.encode(corpus["keyphrase_list"], show_progress_bar=False)
+
+        np.testing.assert_allclose(corpus["keyphrase_vectors"], expected)
+
+    def test_a_wrong_vector_count_fails_the_run(self, fitted_clusterer, corpus):
+        class ShortEmbedder:
+            def encode(self, texts, show_progress_bar=None):
+                return np.zeros((len(texts) - 1, 3))
+
+        store = Store.from_clusterer(fitted_clusterer)
+        store.add(CorpusEntry("keyphrase_list", corpus["keyphrase_list"]))
+
+        failures = Executor(store).run(KeyphraseVectorProducer(ShortEmbedder()))
+
+        assert "keyphrase_vectors" in failures
+        assert "keyphrase vectors for" in failures["keyphrase_vectors"]
+        assert store.keyphrase_vectors.state is EntryState.FAILED
+
+
+def test_producers_write_the_corpus_through_the_executor(
+    fitted_clusterer, all_sentences, embedder, corpus
+):
+    store = Store.from_clusterer(fitted_clusterer)
+    store.add(CorpusEntry("object_texts", all_sentences))
+    executor = Executor(store)
+
+    assert (
+        executor.run(
+            KeyphraseBuilder(n_jobs=1), input_names={"objects": "object_texts"}
+        )
+        == {}
+    )
+    assert executor.run(KeyphraseVectorProducer(embedder)) == {}
+
+    assert store.keyphrase_list.value == corpus["keyphrase_list"]
+    np.testing.assert_allclose(
+        store.keyphrase_vectors.value, corpus["keyphrase_vectors"]
+    )
+
+
+# Tests that are the same across the keyphrase annotators are parametrized
+
+# Chosen so that on this data, leaving any one at its default changes the keyphrases
+INFO_WEIGHTED_PARAMS = dict(
+    n_keyphrases=8,
+    prior_strength=0.5,
+    weight_power=1.0,
+    max_alpha=0.8,
+    min_alpha=0.4,
+    alpha_tolerance=0.2,
 )
-@pytest.mark.parametrize("builder_name", ["builder", "builder_with_missing_vectors"])
-def test_submodular_annotator_matches_legacy_submodular_keyphrases(
-    builder_name, submodular_function, request, embedder, store, fitted_clusterer
-):
-    builder = request.getfixturevalue(builder_name)
-    annotator = SubmodularKeyphraseAnnotator(
-        builder,
+CENTRAL_PARAMS = dict(n_keyphrases=8, diversify_alpha=0.6)
+BM25_PARAMS = dict(n_keyphrases=8, k1=1.0, b=0.3, diversify_alpha=0.6)
+SUBMODULAR_PARAMS = dict(n_keyphrases=8, prior_strength=0.5, weight_power=1.0)
+
+ANNOTATOR_CLASSES = [
+    InformationWeightedKeyphraseAnnotator,
+    CentralKeyphraseAnnotator,
+    BM25KeyphraseAnnotator,
+    SubmodularKeyphraseAnnotator,
+]
+# (annotator class, legacy function, settings) for the checks every method shares
+METHODS = [
+    pytest.param(
+        InformationWeightedKeyphraseAnnotator,
+        information_weighted_keyphrases,
+        INFO_WEIGHTED_PARAMS,
+        id="information_weighted",
+    ),
+    pytest.param(
+        CentralKeyphraseAnnotator, central_keyphrases, CENTRAL_PARAMS, id="central"
+    ),
+    pytest.param(BM25KeyphraseAnnotator, bm25_keyphrases, BM25_PARAMS, id="bm25"),
+    *(
+        pytest.param(
+            SubmodularKeyphraseAnnotator,
+            submodular_selection_information_keyphrases,
+            {**SUBMODULAR_PARAMS, "submodular_function": function},
+            id=function,
+        )
+        for function in SubmodularKeyphraseAnnotator.submodular_functions
+    ),
+]
+
+every_annotator = pytest.mark.parametrize(
+    "annotator_class",
+    ANNOTATOR_CLASSES,
+    ids=lambda cls: cls.__name__,
+)
+
+
+class TestEveryKeyphraseAnnotator:
+    @pytest.mark.parametrize("annotator_class, function, params", METHODS)
+    def test_matches_legacy(
+        self,
+        annotator_class,
+        function,
+        params,
+        store,
+        corpus,
         embedder,
-        submodular_function=submodular_function,
-        **SUBMODULAR_PARAMS,
+        fitted_clusterer,
+    ):
+        Executor(store).run(annotator_class(**params))
+
+        layers = fitted_clusterer.cluster_layers_
+        expected = legacy_keyphrases(function, layers, corpus, embedder, **params)
+        actual = stored_keyphrases(store, len(layers))
+        assert_plain_keyphrase_lists(actual)
+        assert actual == as_lists(expected)
+
+    @every_annotator
+    def test_leaves_the_stored_vectors_unchanged(self, annotator_class, store):
+        before = store.keyphrase_vectors.value.copy()
+
+        Executor(store).run(annotator_class())
+
+        np.testing.assert_array_equal(store.keyphrase_vectors.value, before)
+
+    @every_annotator
+    def test_selects_n_keyphrases_for_each_node(self, annotator_class, store):
+        failures = Executor(store).run(annotator_class(n_keyphrases=3))
+
+        assert failures == {}
+        assert max(len(keyphrases) for keyphrases in store.keyphrases.values()) == 3
+
+    @every_annotator
+    def test_annotate_rejects_indices_beyond_the_keyphrase_matrix(
+        self, annotator_class, corpus
+    ):
+        n_objects = corpus["object_x_keyphrase_matrix"].shape[0]
+        indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.array([n_objects])}
+
+        with pytest.raises(ValueError, match="same corpus"):
+            annotator_class().annotate(
+                tuple(indices), cluster_object_indices=indices, **corpus
+            )
+
+    @every_annotator
+    def test_rejects_a_partial_layer(self, annotator_class, store):
+        first = next(iter(store.tree.layer(0)))
+
+        with pytest.raises(ValueError, match="only partly selected"):
+            Executor(store).run(annotator_class(), nodes=[first])
+
+    @every_annotator
+    def test_reads_the_keyphrase_corpus(self, annotator_class):
+        specs = parse_annotator_input_specs(annotator_class())
+
+        for name in (
+            "object_x_keyphrase_matrix",
+            "keyphrase_list",
+            "keyphrase_vectors",
+        ):
+            assert isinstance(specs[name], CorpusInput)
+
+    @every_annotator
+    def test_takes_settings_only(self, annotator_class):
+        """checks the keyword-only settings to make sure passing (builder, embedder) raises
+        instead of silently binding to n_keyphrases"""
+        with pytest.raises(TypeError):
+            annotator_class(object())
+
+
+# algorithm-specific tests
+
+
+def test_information_weighted_annotate_needs_two_nodes_with_objects(corpus):
+    annotator = InformationWeightedKeyphraseAnnotator()
+    indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.array([], dtype=int)}
+
+    with pytest.raises(ValueError, match="at least two nodes"):
+        annotator.annotate(tuple(indices), cluster_object_indices=indices, **corpus)
+
+
+def test_central_annotate_rejects_a_node_without_objects(corpus):
+    indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.array([], dtype=int)}
+
+    with pytest.raises(ValueError, match="no objects"):
+        CentralKeyphraseAnnotator().annotate(
+            tuple(indices), cluster_object_indices=indices, **corpus
+        )
+
+
+def test_bm25_annotate_matches_legacy_on_a_node_without_objects(corpus, embedder):
+    annotator = BM25KeyphraseAnnotator(**BM25_PARAMS)
+    indices = {
+        NodeId(0, 0): np.arange(20),
+        NodeId(0, 1): np.array([], dtype=int),
+        NodeId(0, 2): np.arange(20, 40),
+    }
+    labels = np.full(corpus["object_x_keyphrase_matrix"].shape[0], -1)
+    labels[:20] = 0
+    labels[20:40] = 2
+
+    result = annotator.annotate(
+        tuple(indices), cluster_object_indices=indices, **corpus
     )
 
-    Executor(store).run(annotator)
-
-    expected = legacy_submodular_keyphrases(
-        fitted_clusterer.cluster_layers_, builder, embedder, submodular_function
+    expected = bm25_keyphrases(
+        labels,
+        corpus["object_x_keyphrase_matrix"],
+        corpus["keyphrase_list"],
+        corpus["keyphrase_vectors"].copy(),
+        embedder,
+        **BM25_PARAMS,
     )
-    actual = [
-        [store.keyphrases[n] for n in store.tree.layer(layer_id)]
-        for layer_id in range(len(expected))
-    ]
-    assert_plain_keyphrase_lists(actual)
-    assert actual == as_lists(expected)
+    assert expected[1] == ["No notable keyphrases"]
+    assert list(result["keyphrases"].values()) == expected
 
 
-def test_submodular_annotator_embeds_missing_vectors_into_its_own_copy(
-    builder_with_missing_vectors, embedder, store
-):
-    builder = builder_with_missing_vectors
-    before = builder.keyphrase_vectors_.copy()
-    annotator = SubmodularKeyphraseAnnotator(builder, embedder)
-
-    Executor(store).run(annotator)
-
-    np.testing.assert_array_equal(builder.keyphrase_vectors_, before)
-    assert not np.array_equal(annotator.keyphrase_vectors, before)
-
-
-def test_submodular_annotator_selects_n_keyphrases_for_each_node(
-    builder, embedder, store
-):
-    annotator = SubmodularKeyphraseAnnotator(builder, embedder, n_keyphrases=3)
-
-    failures = Executor(store).run(annotator)
-
-    assert failures == {}
-    assert max(len(keyphrases) for keyphrases in store.keyphrases.values()) == 3
-
-
-def test_submodular_annotator_rejects_an_unknown_submodular_function(builder):
+def test_submodular_annotator_rejects_an_unknown_submodular_function():
     with pytest.raises(ValueError, match="unknown submodular_function"):
-        SubmodularKeyphraseAnnotator(builder, submodular_function="greedy")
+        SubmodularKeyphraseAnnotator(submodular_function="greedy")
 
 
-def test_submodular_annotator_requires_a_fitted_builder():
-    with pytest.raises(NotFittedError):
-        SubmodularKeyphraseAnnotator(KeyphraseBuilder())
-
-
-def test_submodular_annotate_rejects_indices_beyond_the_keyphrase_matrix(builder):
-    annotator = SubmodularKeyphraseAnnotator(builder)
-    n_objects = builder.object_x_keyphrase_matrix_.shape[0]
-    indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.array([n_objects])}
-
-    with pytest.raises(ValueError, match="same corpus"):
-        annotator.annotate(tuple(indices), cluster_object_indices=indices)
-
-
-def test_submodular_annotate_matches_legacy_on_a_layer_with_one_node(builder, embedder):
-    annotator = SubmodularKeyphraseAnnotator(builder, embedder, **SUBMODULAR_PARAMS)
+def test_submodular_annotate_matches_legacy_on_a_layer_with_one_node(corpus, embedder):
+    annotator = SubmodularKeyphraseAnnotator(**SUBMODULAR_PARAMS)
     indices = {NodeId(0, 0): np.arange(40)}
-    labels = np.full(builder.object_x_keyphrase_matrix_.shape[0], -1)
+    labels = np.full(corpus["object_x_keyphrase_matrix"].shape[0], -1)
     labels[:40] = 0
 
-    result = annotator.annotate(tuple(indices), cluster_object_indices=indices)
+    result = annotator.annotate(
+        tuple(indices), cluster_object_indices=indices, **corpus
+    )
 
     expected = submodular_selection_information_keyphrases(
         labels,
-        builder.object_x_keyphrase_matrix_,
-        builder.keyphrase_list_,
-        builder.keyphrase_vectors_.copy(),
+        corpus["object_x_keyphrase_matrix"],
+        corpus["keyphrase_list"],
+        corpus["keyphrase_vectors"].copy(),
         embedder,
         **SUBMODULAR_PARAMS,
     )
     assert as_lists([list(result["keyphrases"].values())]) == as_lists([expected])
-
-
-def test_submodular_annotator_needs_an_embedding_model_if_the_builder_has_no_vectors(
-    builder_without_vectors,
-):
-    with pytest.raises(ValueError, match="no keyphrase vectors"):
-        SubmodularKeyphraseAnnotator(builder_without_vectors)
-
-
-def test_submodular_annotator_embeds_the_keyphrases_if_the_builder_has_no_vectors(
-    builder_without_vectors, embedder
-):
-    annotator = SubmodularKeyphraseAnnotator(builder_without_vectors, embedder)
-
-    n_keyphrases = len(builder_without_vectors.keyphrase_list_)
-    assert annotator.keyphrase_vectors.shape[0] == n_keyphrases
-
-
-def test_submodular_annotator_rejects_a_partial_layer(builder, store):
-    annotator = SubmodularKeyphraseAnnotator(builder)
-    first = next(iter(store.tree.layer(0)))
-
-    with pytest.raises(ValueError, match="only partly selected"):
-        Executor(store).run(annotator, nodes=[first])

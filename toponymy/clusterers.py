@@ -176,7 +176,7 @@ class ClusterLayer:
     def cluster_labels(self) -> NDArray[np.int64]:
         """Alias of ``labels``.
 
-        This is the name that ``AnnotationStore.from_clusterer`` and the legacy
+        This is the name that ``Store.from_clusterer`` and the legacy
         cluster layer classes read.
         """
         return self.labels

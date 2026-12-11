@@ -5,7 +5,11 @@ import pytest
 import scipy.sparse
 
 from toponymy._annotation_bridge import copy_layers_to_store
-from toponymy.annotation import Annotation, Store, AnnotationTree
+from toponymy.annotation import (
+    Annotation,
+    Store,
+    AnnotationTree,
+)
 from toponymy.cluster_layer import ClusterLayerSummaryText, ClusterLayerText
 from toponymy.clustering import build_cluster_tree, centroids_from_labels
 from toponymy.exemplar_texts import DiverseExemplarAnnotator, diverse_exemplars
@@ -15,6 +19,7 @@ from toponymy.keyphrases import (
     InformationWeightedKeyphraseAnnotator,
     KeyphraseBuilder,
     SubmodularKeyphraseAnnotator,
+    KeyphraseVectorProducer,
 )
 from toponymy.tests.helpers.dummy_wrappers import CountingNamer, SummaryCountingNamer
 from toponymy.toponymy import Toponymy, _keyphrase_annotator, _with_null_topic
@@ -35,7 +40,7 @@ def make_model(llm, embedder, fitted_clusterer):
             llm,
             embedder,
             fitted_clusterer,
-            keyphrase_builder=KeyphraseBuilder(n_jobs=1, embedder=embedder),
+            keyphrase_builder=KeyphraseBuilder(n_jobs=1),
             verbose=False,
             **kwargs,
         )
@@ -50,7 +55,7 @@ def make_counting_model(embedder, fitted_clusterer):
             namer,
             embedder,
             clusterer,
-            keyphrase_builder=KeyphraseBuilder(n_jobs=1, embedder=embedder),
+            keyphrase_builder=KeyphraseBuilder(n_jobs=1),
             verbose=False,
             **kwargs,
         )
@@ -197,6 +202,10 @@ def test_fit_keyphrases_match_the_layer_method(
         assert fitted == [list(map(str, phrases)) for phrases in expected]
         nodes = model.store_.tree.layer(layer_id)
         assert [model.store_.keyphrases[node] for node in nodes] == fitted
+    store = model.store_
+    assert model.keyphrase_list_ is store.keyphrase_list.value
+    assert model.object_x_keyphrase_matrix_ is store.object_x_keyphrase_matrix.value
+    assert model.keyphrase_vectors_ is store.keyphrase_vectors.value
 
 
 @pytest.mark.parametrize(
@@ -217,11 +226,7 @@ def test_fit_keyphrases_match_the_layer_method(
 def test_keyphrase_annotator_for_each_method_uses_the_layer_settings(
     method, annotator_class, settings
 ):
-    fitted = SimpleNamespace(
-        object_x_keyphrase_matrix_=scipy.sparse.csr_matrix((3, 2)),
-        keyphrase_list_=["a", "b"],
-        keyphrase_vectors_=np.zeros((2, 2)),
-    )
+
     layer = ClusterLayerText(
         np.zeros(3, dtype=int),
         np.zeros((1, 2)),
@@ -230,7 +235,7 @@ def test_keyphrase_annotator_for_each_method_uses_the_layer_settings(
         keyphrase_diversify_alpha=0.7,
     )
 
-    annotator = _keyphrase_annotator(method, fitted, None, layer)
+    annotator = _keyphrase_annotator(method, layer)
 
     assert type(annotator) is annotator_class
     assert annotator.n_keyphrases == 5
@@ -275,12 +280,10 @@ def test_fit_leaves_custom_keyphrase_layers_alone(
 def test_fit_rejects_keyphrase_method_with_keyphrase_annotators(
     make_model, embedder, all_sentences, object_vectors, clusterable_vectors
 ):
-    builder = KeyphraseBuilder(n_jobs=1, embedder=embedder)
-    builder.fit_transform(all_sentences)
     model = make_model(
         annotators=[
             DiverseExemplarAnnotator(),
-            CentralKeyphraseAnnotator(builder, embedder),
+            CentralKeyphraseAnnotator(),
         ]
     )
 
@@ -498,13 +501,13 @@ def test_fit_rejects_an_unknown_subtopic_method(
 def test_fit_runs_the_given_annotators(
     make_model, embedder, all_sentences, object_vectors, clusterable_vectors
 ):
-    annotator = DiverseExemplarAnnotator(n_exemplars=3)
-    builder = KeyphraseBuilder(n_jobs=1, embedder=embedder)
-    builder.fit_transform(all_sentences)
+    exemplar_annotator = DiverseExemplarAnnotator(n_exemplars=3)
     model = make_model(
         annotators=[
-            annotator,
-            CentralKeyphraseAnnotator(builder, embedder, n_keyphrases=3),
+            exemplar_annotator,
+            KeyphraseBuilder(n_jobs=1),
+            KeyphraseVectorProducer(embedder),
+            CentralKeyphraseAnnotator(n_keyphrases=3),
         ]
     ).fit(all_sentences, object_vectors, clusterable_vectors)
 
@@ -518,10 +521,17 @@ def test_fit_runs_the_given_annotators(
             object_to_text_function=None,
         )
         assert (layer.exemplars, layer.exemplar_indices) == expected
-    assert annotator.null_topic is None
+    assert exemplar_annotator.null_topic is None
+
+    # The listed producers made the keyphrase corpus from the store's objects,
+    # and fit made none of its own
+    store = model.store_
+    expected_corpus = KeyphraseBuilder(n_jobs=1).produce(objects=all_sentences)
+    assert store.keyphrase_list.value == expected_corpus["keyphrase_list"]
+    assert len(store.keyphrase_vectors.value) == len(store.keyphrase_list.value)
+    assert "aligned_texts" not in store
 
     # fit built no keyphrase corpus of its own, and copied the annotator's keyphrases
-    assert not hasattr(model, "object_x_keyphrase_matrix_")
     for layer_id, layer in enumerate(model.cluster_layers_):
         nodes = model.store_.tree.layer(layer_id)
         stored = [model.store_.keyphrases[node] for node in nodes]

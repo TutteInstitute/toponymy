@@ -16,7 +16,7 @@ class TextEmbedderProtocol(Protocol):
     def encode(
         self,
         texts: Sequence[str],
-        show_progress_bar: Optional[bool],
+        show_progress_bar: Optional[bool] = None,
         *args,
         **kwargs,
     ) -> NDArray[np.floating]: ...
