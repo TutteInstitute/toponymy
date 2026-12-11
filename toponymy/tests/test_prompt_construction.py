@@ -9,7 +9,6 @@ from toponymy.prompt_construction import (
     distinguish_topic_names_prompt,
     render_prompt,
 )
-from sentence_transformers import SentenceTransformer
 
 
 def test_topic_name_prompt_no_subtopics():
@@ -305,17 +304,15 @@ def test_cluster_topic_names_for_renaming_with_embeddings():
     assert set(labels) == {0, 1}
 
 
-def test_cluster_topic_names_for_renaming_without_embeddings():
+def test_cluster_topic_names_for_renaming_without_embeddings(embedder):
     topic_names = ["Topic A", "Topic B", "Topic C", "Topic D"]
-    embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
 
     clusters_for_renaming, labels = cluster_topic_names_for_renaming(
-        topic_names, embedding_model=embedding_model
+        topic_names, embedding_model=embedder
     )
 
     assert len(clusters_for_renaming) > 0
     assert len(labels) == len(topic_names)
-    del embedding_model  # Clean up to avoid memory issues in tests
 
 
 def test_cluster_topic_names_for_renaming_no_clusters():
