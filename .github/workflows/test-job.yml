@@ -21,6 +21,10 @@ on:
       changed-notebooks:
         type: string
         default: ''
+      install-ollama:
+        description: Install Ollama so the Ollama tests run; without it they skip
+        type: boolean
+        default: true
     secrets:
       OPENAI_API_KEY:
         required: false
@@ -71,15 +75,15 @@ jobs:
       if: inputs.suite != 'external'
       run: uv run python -m ipykernel install --user --name toponymy-uv
     - name: Install Ollama on Linux
-      if: inputs.suite != 'external' && runner.os == 'Linux'
+      if: inputs.suite != 'external' && inputs.install-ollama && runner.os == 'Linux'
       run: |
         curl -fsSL https://ollama.com/install.sh -o "$RUNNER_TEMP/install-ollama.sh"
         sh "$RUNNER_TEMP/install-ollama.sh"
     - name: Install Ollama on macOS
-      if: inputs.suite != 'external' && runner.os == 'macOS'
+      if: inputs.suite != 'external' && inputs.install-ollama && runner.os == 'macOS'
       run: brew install ollama
     - name: Install Ollama on Windows
-      if: inputs.suite != 'external' && runner.os == 'Windows'
+      if: inputs.suite != 'external' && inputs.install-ollama && runner.os == 'Windows'
       shell: pwsh
       run: |
         $archive = Join-Path $env:RUNNER_TEMP "ollama-windows-amd64.zip"
@@ -89,7 +93,7 @@ jobs:
         Remove-Item -LiteralPath $archive
         $destination | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
     - name: Start Ollama and download a test model
-      if: inputs.suite != 'external'
+      if: inputs.suite != 'external' && inputs.install-ollama
       run: |
         uv run python - <<'PY'
         import os
@@ -131,7 +135,7 @@ jobs:
             raise RuntimeError("No Ollama test model could be downloaded")
         PY
     - name: Print Ollama info
-      if: inputs.suite != 'external'
+      if: inputs.suite != 'external' && inputs.install-ollama
       run: |
         uv run python - <<'PY'
         import subprocess
@@ -195,7 +199,7 @@ jobs:
           ${{ runner.temp }}/ollama.log
         if-no-files-found: warn
     - name: Stop Ollama started by this job
-      if: always() && inputs.suite != 'external'
+      if: always() && inputs.suite != 'external' && inputs.install-ollama
       run: |
         python - <<'PY'
         import os
