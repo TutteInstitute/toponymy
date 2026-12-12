@@ -1209,6 +1209,62 @@ class Store(Mapping[str, Any]):
             )
         self._entries[name] = entry
 
+    def add_encoder(
+        self,
+        name: str,
+        model: Any,
+        description: str | None = None,
+        *,
+        replace: bool = False,
+        threshold: float | None = None,
+        on_mismatch: str = "raise",
+    ) -> Any:
+        """Add an encoder, anything with ``encode``, as an ``EncoderEntry``.
+
+        The entry records the model's signature, facts about it that are safe to
+        save, and the description. If the store already holds an empty encoder of
+        this name, one left by a load, the model is checked against the saved
+        signature and bound to it instead; ``threshold`` and ``on_mismatch`` apply
+        to that check. See ``EncoderEntry.bind``.
+
+        Returns
+        -------
+        EncoderEntry
+            The entry now in the store.
+
+        Raises
+        ------
+        EncoderMismatchError
+            If the model does not match the saved signature and ``on_mismatch`` is
+            "raise".
+        ValueError
+            If the name is taken without ``replace`` or collides with an attribute
+            of the store.
+        """
+        from toponymy.encoder_entry import EncoderEntry
+        from toponymy.encoder_signature import DEFAULT_THRESHOLD
+
+        current = self._entries.get(name)
+        if (
+            isinstance(current, EncoderEntry)
+            and current.state is EntryState.EMPTY
+            and not replace
+        ):
+            current.bind(
+                model,
+                threshold=DEFAULT_THRESHOLD if threshold is None else threshold,
+                on_mismatch=on_mismatch,
+            )
+            if description is not None:
+                current.description = description
+            return current
+
+        # Fail before the model is embedded if the name can't be used
+        self._check_addable(name, replace=replace)
+        entry = EncoderEntry(name, model, description=description)
+        self.add(entry, replace=replace)
+        return entry
+
     def _annotation_items(self) -> Iterator[tuple[str, BaseAnnotation[Any]]]:
         return (
             (name, entry)
