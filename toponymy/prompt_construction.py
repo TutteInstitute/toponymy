@@ -1,3 +1,5 @@
+import copy
+
 import numpy as np
 
 from toponymy.templates import PROMPT_TEMPLATES, SUMMARY_KINDS, SUMMARY_PROMPT_TEMPLATES
@@ -10,6 +12,14 @@ from toponymy._utils import handle_deprecated_prompt_format
 
 from typing import List, Optional, Any, Tuple, Union, Dict
 
+try:
+    from jsonschema.exceptions import SchemaError as _JSONSchemaError
+    from jsonschema.validators import validator_for as _json_schema_validator_for
+except ImportError:  # pragma: no cover
+    # jsonschema is installed as a dependency of litellm; without it, schemas are
+    # passed along unchecked.
+    _json_schema_validator_for = None
+
 COSINE_DISTANCE_EPSILON = 1e-6
 
 # Every rendering of a prompt that an LLM wrapper might ask for. Prompts carry all
@@ -17,9 +27,49 @@ COSINE_DISTANCE_EPSILON = 1e-6
 PROMPT_RENDERINGS = ("system", "user", "combined")
 
 
+def _resolve_json_schema(
+    template_set: Dict[str, Any], render_params: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """
+    Resolve the JSON schema of the response a prompt asks for, if its template set
+    provides one.
+
+    A template set provides a schema under "json_schema", either as a dictionary or,
+    when the schema depends on what the prompt is rendered with, as a callable that
+    takes the render parameters and returns one.
+    """
+    json_schema = template_set.get("json_schema")
+    if json_schema is None:
+        return None
+
+    if callable(json_schema):
+        json_schema = json_schema(render_params)
+    else:
+        # Each prompt gets its own copy, so that nothing handling a prompt can
+        # change the template set it was built from.
+        json_schema = copy.deepcopy(json_schema)
+
+    if not isinstance(json_schema, dict):
+        raise TypeError(
+            f"Prompt template set must provide its json_schema as a dictionary, or "
+            f"as a callable returning one, got {type(json_schema)}."
+        )
+
+    if _json_schema_validator_for is not None:
+        try:
+            _json_schema_validator_for(json_schema).check_schema(json_schema)
+        except _JSONSchemaError as error:
+            raise ValueError(
+                f"Prompt template set provides a json_schema that is not a valid "
+                f"JSON schema: {error.message}"
+            ) from error
+
+    return json_schema
+
+
 def render_prompt(
     template_set: Dict[str, Any], render_params: Dict[str, Any]
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """
     Render every variant of a prompt that an LLM wrapper might need.
 
@@ -27,14 +77,18 @@ def render_prompt(
     ----------
     template_set : Dict[str, Any]
         A section of a prompt template set (for example ``PROMPT_TEMPLATES["layer"]``),
-        providing a jinja2 template for each entry of ``PROMPT_RENDERINGS``.
+        providing a jinja2 template for each entry of ``PROMPT_RENDERINGS``. It may
+        also provide a "json_schema" describing the response the prompt asks for,
+        either as a dictionary or as a callable that takes ``render_params`` and
+        returns one.
     render_params : Dict[str, Any]
         The parameters to render the templates with.
 
     Returns
     -------
-    prompt: Dict[str, str]
-        The rendered prompt, keyed by rendering.
+    prompt: Dict[str, Any]
+        The rendered prompt, keyed by rendering. If the template set provides a
+        JSON schema, the prompt also carries it under "json_schema".
     """
     missing = [key for key in PROMPT_RENDERINGS if key not in template_set]
     if missing:
@@ -45,10 +99,16 @@ def render_prompt(
             f"the rendering its provider supports."
         )
 
-    return {
+    prompt = {
         rendering: template_set[rendering].render(**render_params)
         for rendering in PROMPT_RENDERINGS
     }
+
+    json_schema = _resolve_json_schema(template_set, render_params)
+    if json_schema is not None:
+        prompt["json_schema"] = json_schema
+
+    return prompt
 
 
 def find_threshold_for_max_cluster_size(
@@ -168,7 +228,7 @@ def distinguish_topic_names_prompt(
     exemplar_end_delimiter: str = '"\n',
     prompt_format: Optional[str] = None,
     prompt_template: Optional[Dict[str, Any]] = None,
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """
     Construct a prompt for distinguishing between multiple topics.
 
@@ -210,13 +270,15 @@ def distinguish_topic_names_prompt(
     prompt_template : Optional[str], optional
         Custom prompt template to use, by default None. If provided, this will override
         the default prompt template. Custom templates must provide a template for each
-        of "system", "user" and "combined".
+        of "system", "user" and "combined", and may provide a "json_schema" for the
+        response.
 
     Returns
     -------
     prompt: dict
         LLM Prompt for distinguishing between the topics, keyed by rendering
-        ("system", "user" and "combined").
+        ("system", "user" and "combined"), along with the "json_schema" of the
+        response when the prompt template provides one.
     """
     handle_deprecated_prompt_format(prompt_format)
 
@@ -390,7 +452,7 @@ def topic_name_prompt(
     exemplar_end_delimiter: str = '"\n',
     prompt_format: Optional[str] = None,
     prompt_template: Optional[Dict[str, Any]] = None,
-) -> Union[str, Dict[str, str]]:
+) -> Union[str, Dict[str, Any]]:
     """
     Construct a prompt for naming a topic.
 
@@ -432,14 +494,16 @@ def topic_name_prompt(
     prompt_template : Optional[str], optional
         Custom prompt template to use, by default None. If provided, this will override
         the default prompt template. Custom templates must provide a template for each
-        of "system", "user" and "combined".
+        of "system", "user" and "combined", and may provide a "json_schema" for the
+        response.
 
     Returns
     -------
     prompt: dict or str
         LLM Prompt for naming the topic, keyed by rendering ("system", "user" and
-        "combined"). A topic with a single already-named subtopic needs no LLM call,
-        and is returned instead as a "[!SKIP!]: <name>" string.
+        "combined"), along with the "json_schema" of the response when the prompt
+        template provides one. A topic with a single already-named subtopic needs no
+        LLM call, and is returned instead as a "[!SKIP!]: <name>" string.
     """
     handle_deprecated_prompt_format(prompt_format)
 
@@ -625,7 +689,7 @@ def topic_summary_prompt(
     exemplar_end_delimiter: str = '"\n',
     prompt_format: Optional[str] = None,
     prompt_template: Optional[Dict[str, Any]] = None,
-) -> Union[str, Dict[str, str]]:
+) -> Union[str, Dict[str, Any]]:
     """
     Construct a prompt for naming and summarizing a topic.
 
@@ -667,15 +731,17 @@ def topic_summary_prompt(
     prompt_template : Optional[str], optional
         Custom prompt template to use, by default None. If provided, this will override
         the default prompt template. Custom templates must provide a template for each
-        of "system", "user" and "combined".
+        of "system", "user" and "combined", and may provide a "json_schema" for the
+        response.
 
     Returns
     -------
     prompt: dict or str
         LLM Prompt for naming and summarizing the topic, keyed by rendering
-        ("system", "user" and "combined"). A topic with a single already-named
-        subtopic needs no LLM call, and is returned instead as a "[!SKIP!]: ..."
-        string carrying its name, summary and explanation.
+        ("system", "user" and "combined"), along with the "json_schema" of the
+        response when the prompt template provides one. A topic with a single
+        already-named subtopic needs no LLM call, and is returned instead as a
+        "[!SKIP!]: ..." string carrying its name, summary and explanation.
     """
     handle_deprecated_prompt_format(prompt_format)
 
