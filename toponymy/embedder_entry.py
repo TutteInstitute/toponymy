@@ -114,11 +114,13 @@ class EmbedderEntry(CorpusEntry):
         and this is not, it is taken from the model.
     """
 
-    # TODO: change this to kind = "embedder" once the executor changes of #273 are in.
-    # It is "corpus" for now so that inputs that read corpus entries read this one
-    # without changes to the executor, which is being rewritten. The kind will need an
-    # input spec that reads it and entries in the executor's kind tables, and a
-    # serializer can then dispatch on the kind in place of isinstance.
+    # TODO: change this to kind = "model" once the executor changes of #273 are in. The
+    # kind is meant to cover embedders and LLM namers alike, with this class and an
+    # LLM entry sharing a base. It is "corpus" for now so that inputs that read corpus
+    # entries read this one without changes to the executor, which is being rewritten.
+    # The kind will need an input spec that reads it and entries in the executor's
+    # kind tables, and a serializer can then dispatch on the kind in place of
+    # isinstance.
     def __init__(
         self,
         name: str,
