@@ -1209,7 +1209,7 @@ class Store(Mapping[str, Any]):
             )
         self._entries[name] = entry
 
-    def add_encoder(
+    def add_embedder(
         self,
         name: str,
         model: Any,
@@ -1219,34 +1219,34 @@ class Store(Mapping[str, Any]):
         threshold: float | None = None,
         on_mismatch: str = "raise",
     ) -> Any:
-        """Add an encoder, anything with ``encode``, as an ``EncoderEntry``.
+        """Add an embedder, anything with ``encode``, as an ``EmbedderEntry``.
 
         The entry records the model's signature, facts about it that are safe to
-        save, and the description. If the store already holds an empty encoder of
+        save, and the description. If the store already holds an empty embedder of
         this name, one left by a load, the model is checked against the saved
         signature and bound to it instead; ``threshold`` and ``on_mismatch`` apply
-        to that check. See ``EncoderEntry.bind``.
+        to that check. See ``EmbedderEntry.bind``.
 
         Returns
         -------
-        EncoderEntry
+        EmbedderEntry
             The entry now in the store.
 
         Raises
         ------
-        EncoderMismatchError
+        EmbedderMismatchError
             If the model does not match the saved signature and ``on_mismatch`` is
             "raise".
         ValueError
             If the name is taken without ``replace`` or collides with an attribute
             of the store.
         """
-        from toponymy.encoder_entry import EncoderEntry
-        from toponymy.encoder_signature import DEFAULT_THRESHOLD
+        from toponymy.embedder_entry import EmbedderEntry
+        from toponymy.embedder_signature import DEFAULT_THRESHOLD
 
         current = self._entries.get(name)
         if (
-            isinstance(current, EncoderEntry)
+            isinstance(current, EmbedderEntry)
             and current.state is EntryState.EMPTY
             and not replace
         ):
@@ -1261,7 +1261,7 @@ class Store(Mapping[str, Any]):
 
         # Fail before the model is embedded if the name can't be used
         self._check_addable(name, replace=replace)
-        entry = EncoderEntry(name, model, description=description)
+        entry = EmbedderEntry(name, model, description=description)
         self.add(entry, replace=replace)
         return entry
 

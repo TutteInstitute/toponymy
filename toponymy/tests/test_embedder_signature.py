@@ -3,23 +3,23 @@ import json
 import numpy as np
 import pytest
 
-from toponymy.encoder_signature import (
+from toponymy.embedder_signature import (
     DEFAULT_THRESHOLD,
     PROBE_TEXTS,
     PROBE_VERSION,
-    EncoderMismatchError,
-    EncoderSignature,
-    check_encoder,
+    EmbedderMismatchError,
+    EmbedderSignature,
+    check_embedder,
     compare_signatures,
     compute_signature,
 )
-from toponymy.tests.helpers.seeded_encoder import SeededEncoder
+from toponymy.tests.helpers.seeded_embedder import SeededEmbedder
 
 
-def test_the_same_encoder_matches_itself():
-    signature = compute_signature(SeededEncoder())
+def test_the_same_embedder_matches_itself():
+    signature = compute_signature(SeededEmbedder())
 
-    comparison = check_encoder(SeededEncoder(), signature)
+    comparison = check_embedder(SeededEmbedder(), signature)
 
     assert comparison.compatible
     assert comparison.min_cosine == pytest.approx(1.0)
@@ -28,7 +28,7 @@ def test_the_same_encoder_matches_itself():
 
 
 def test_the_default_signature_uses_the_probe_set():
-    signature = compute_signature(SeededEncoder(dimension=16))
+    signature = compute_signature(SeededEmbedder(dimension=16))
 
     assert signature.probes == PROBE_TEXTS
     assert signature.version == PROBE_VERSION
@@ -37,35 +37,35 @@ def test_the_default_signature_uses_the_probe_set():
     assert not signature.vectors.flags.writeable
 
 
-def test_a_noisy_copy_of_the_encoder_still_matches():
-    signature = compute_signature(SeededEncoder())
+def test_a_noisy_copy_of_the_embedder_still_matches():
+    signature = compute_signature(SeededEmbedder())
 
-    comparison = check_encoder(SeededEncoder(noise=0.1), signature)
+    comparison = check_embedder(SeededEmbedder(noise=0.1), signature)
 
     assert 0.9 < comparison.min_cosine < 1.0
     assert comparison.compatible
 
 
-def test_a_different_encoder_of_the_same_dimension_does_not_match():
-    signature = compute_signature(SeededEncoder(salt="a"))
+def test_a_different_embedder_of_the_same_dimension_does_not_match():
+    signature = compute_signature(SeededEmbedder(salt="a"))
 
-    comparison = check_encoder(SeededEncoder(salt="b"), signature)
+    comparison = check_embedder(SeededEmbedder(salt="b"), signature)
 
     assert not comparison.compatible
     assert comparison.min_cosine < DEFAULT_THRESHOLD
     assert "cosine" in comparison.reason
-    with pytest.raises(EncoderMismatchError, match="cosine"):
+    with pytest.raises(EmbedderMismatchError, match="cosine"):
         comparison.raise_if_incompatible()
 
 
 def test_a_mismatch_is_a_value_error():
-    assert issubclass(EncoderMismatchError, ValueError)
+    assert issubclass(EmbedderMismatchError, ValueError)
 
 
 def test_a_different_dimension_is_reported_without_cosines():
-    signature = compute_signature(SeededEncoder(dimension=32))
+    signature = compute_signature(SeededEmbedder(dimension=32))
 
-    comparison = check_encoder(SeededEncoder(dimension=64), signature)
+    comparison = check_embedder(SeededEmbedder(dimension=64), signature)
 
     assert not comparison.compatible
     assert comparison.cosines == ()
@@ -75,35 +75,35 @@ def test_a_different_dimension_is_reported_without_cosines():
 
 
 def test_the_threshold_decides_how_much_drift_is_accepted():
-    signature = compute_signature(SeededEncoder())
-    noisy = SeededEncoder(noise=0.1)
+    signature = compute_signature(SeededEmbedder())
+    noisy = SeededEmbedder(noise=0.1)
 
-    assert check_encoder(noisy, signature, threshold=0.9).compatible
-    assert not check_encoder(noisy, signature, threshold=0.9999).compatible
+    assert check_embedder(noisy, signature, threshold=0.9).compatible
+    assert not check_embedder(noisy, signature, threshold=0.9999).compatible
 
 
 @pytest.mark.parametrize("threshold", [1.5, -1.0, -2.0])
 def test_an_invalid_threshold_is_rejected(threshold):
-    signature = compute_signature(SeededEncoder())
+    signature = compute_signature(SeededEmbedder())
 
     with pytest.raises(ValueError, match="threshold"):
         compare_signatures(signature, signature, threshold=threshold)
 
 
-def test_check_encoder_embeds_the_saved_probes_not_the_current_ones():
-    signature = compute_signature(SeededEncoder(), probes=["alpha", "beta"])
-    encoder = SeededEncoder()
+def test_check_embedder_embeds_the_saved_probes_not_the_current_ones():
+    signature = compute_signature(SeededEmbedder(), probes=["alpha", "beta"])
+    embedder = SeededEmbedder()
 
-    comparison = check_encoder(encoder, signature)
+    comparison = check_embedder(embedder, signature)
 
     assert comparison.compatible
     assert signature.version == 0
-    assert encoder.calls == [(["alpha", "beta"], False)]
+    assert embedder.calls == [(["alpha", "beta"], False)]
 
 
 def test_signatures_of_different_probes_cannot_be_compared():
-    first = compute_signature(SeededEncoder(), probes=["alpha", "beta"])
-    second = compute_signature(SeededEncoder(), probes=["alpha", "gamma"])
+    first = compute_signature(SeededEmbedder(), probes=["alpha", "beta"])
+    second = compute_signature(SeededEmbedder(), probes=["alpha", "gamma"])
 
     comparison = compare_signatures(first, second)
 
@@ -112,8 +112,8 @@ def test_signatures_of_different_probes_cannot_be_compared():
 
 
 def test_a_zero_vector_never_matches():
-    signature = compute_signature(SeededEncoder())
-    zeroed = EncoderSignature(
+    signature = compute_signature(SeededEmbedder())
+    zeroed = EmbedderSignature(
         signature.version, signature.probes, np.zeros_like(signature.vectors)
     )
 
@@ -124,9 +124,9 @@ def test_a_zero_vector_never_matches():
 
 
 def test_a_signature_survives_json():
-    signature = compute_signature(SeededEncoder(dimension=24))
+    signature = compute_signature(SeededEmbedder(dimension=24))
 
-    restored = EncoderSignature.from_dict(json.loads(json.dumps(signature.to_dict())))
+    restored = EmbedderSignature.from_dict(json.loads(json.dumps(signature.to_dict())))
 
     assert restored.version == signature.version
     assert restored.probes == signature.probes
@@ -136,17 +136,17 @@ def test_a_signature_survives_json():
 
 def test_a_signature_needs_one_vector_per_probe():
     with pytest.raises(ValueError, match="one vector per probe"):
-        EncoderSignature(1, ("a", "b"), np.zeros((3, 4)))
+        EmbedderSignature(1, ("a", "b"), np.zeros((3, 4)))
     with pytest.raises(ValueError, match="one vector per probe"):
-        EncoderSignature(1, (), np.zeros((0, 4)))
+        EmbedderSignature(1, (), np.zeros((0, 4)))
 
 
 def test_a_signature_needs_finite_vectors():
     with pytest.raises(ValueError, match="finite"):
-        EncoderSignature(1, ("a",), np.array([[1.0, np.nan]]))
+        EmbedderSignature(1, ("a",), np.array([[1.0, np.nan]]))
 
 
-class BrokenEncoder:
+class BrokenEmbedder:
     def __init__(self, output):
         self.output = output
 
@@ -162,6 +162,6 @@ class BrokenEncoder:
         (np.full((len(PROBE_TEXTS), 4), np.nan), "not finite"),
     ],
 )
-def test_an_encoder_with_unusable_output_is_rejected(output, message):
+def test_an_embedder_with_unusable_output_is_rejected(output, message):
     with pytest.raises(ValueError, match=message):
-        compute_signature(BrokenEncoder(output))
+        compute_signature(BrokenEmbedder(output))

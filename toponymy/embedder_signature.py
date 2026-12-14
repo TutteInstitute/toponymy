@@ -1,9 +1,9 @@
-"""Signatures that check whether two encoders embed text into the same space.
+"""Signatures that check whether two embedders embed text into the same space.
 
-A signature is a small set of fixed probe texts and the vectors an encoder gave
+A signature is a small set of fixed probe texts and the vectors an embedder gave
 them. Saving a signature with a model lets a later session tell whether the
-encoder it was handed is the one that made the saved vectors, whatever kind of
-object that encoder is, as long as it has ``encode``.
+embedder it was handed is the one that made the saved vectors, whatever kind of
+object that embedder is, as long as it has ``encode``.
 """
 
 from __future__ import annotations
@@ -36,13 +36,13 @@ PROBE_TEXTS: Tuple[str, ...] = (
 DEFAULT_THRESHOLD = 0.9
 
 
-class EncoderMismatchError(ValueError):
-    """The encoder does not embed text into the space of a saved signature."""
+class EmbedderMismatchError(ValueError):
+    """The embedder does not embed text into the space of a saved signature."""
 
 
 @dataclass(frozen=True, eq=False)
-class EncoderSignature:
-    """The probe texts and the vectors an encoder gave them.
+class EmbedderSignature:
+    """The probe texts and the vectors an embedder gave them.
 
     Parameters
     ----------
@@ -85,7 +85,7 @@ class EncoderSignature:
         }
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "EncoderSignature":
+    def from_dict(cls, data: Dict[str, Any]) -> "EmbedderSignature":
         return cls(
             version=int(data["version"]),
             probes=tuple(data["probes"]),
@@ -100,7 +100,7 @@ class SignatureComparison:
     Attributes
     ----------
     compatible : bool
-        Whether the encoders embed into the same space.
+        Whether the embedders embed into the same space.
     reason : str
         Why not, or a short summary if compatible.
     expected_dimension, actual_dimension : int
@@ -125,27 +125,29 @@ class SignatureComparison:
 
     def raise_if_incompatible(self) -> None:
         if not self.compatible:
-            raise EncoderMismatchError(self.reason)
+            raise EmbedderMismatchError(self.reason)
 
 
-def _embed(encoder, probes: Sequence[str]) -> np.ndarray:
-    vectors = np.asarray(encoder.encode(list(probes), show_progress_bar=False))
+def _embed(embedder, probes: Sequence[str]) -> np.ndarray:
+    vectors = np.asarray(embedder.encode(list(probes), show_progress_bar=False))
     if vectors.ndim != 2 or vectors.shape[0] != len(probes):
         raise ValueError(
-            f"the encoder returned vectors of shape {vectors.shape} for "
+            f"the embedder returned vectors of shape {vectors.shape} for "
             f"{len(probes)} texts, expected one row per text"
         )
     if not np.all(np.isfinite(vectors)):
-        raise ValueError("the encoder returned vectors that are not finite")
+        raise ValueError("the embedder returned vectors that are not finite")
     return vectors
 
 
-def compute_signature(encoder, probes: Sequence[str] = PROBE_TEXTS) -> EncoderSignature:
-    """Embed the probe texts with an encoder.
+def compute_signature(
+    embedder, probes: Sequence[str] = PROBE_TEXTS
+) -> EmbedderSignature:
+    """Embed the probe texts with an embedder.
 
     Parameters
     ----------
-    encoder : TextEmbedderProtocol
+    embedder : TextEmbedderProtocol
         Anything with ``encode(texts, show_progress_bar)`` that returns one vector
         per text.
     probes : sequence of str, optional
@@ -153,12 +155,12 @@ def compute_signature(encoder, probes: Sequence[str] = PROBE_TEXTS) -> EncoderSi
 
     Returns
     -------
-    EncoderSignature
+    EmbedderSignature
         Its version is ``PROBE_VERSION`` for the default probes and 0 for any others.
     """
     probes = tuple(probes)
     version = PROBE_VERSION if probes == PROBE_TEXTS else 0
-    return EncoderSignature(version, probes, _embed(encoder, probes))
+    return EmbedderSignature(version, probes, _embed(embedder, probes))
 
 
 def _row_cosines(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -171,8 +173,8 @@ def _row_cosines(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def compare_signatures(
-    expected: EncoderSignature,
-    actual: EncoderSignature,
+    expected: EmbedderSignature,
+    actual: EmbedderSignature,
     threshold: float = DEFAULT_THRESHOLD,
 ) -> SignatureComparison:
     """Compare a saved signature with another made from the same probes.
@@ -184,12 +186,12 @@ def compare_signatures(
 
     Parameters
     ----------
-    expected : EncoderSignature
+    expected : EmbedderSignature
         The saved signature.
-    actual : EncoderSignature
-        The signature of the encoder being checked.
+    actual : EmbedderSignature
+        The signature of the embedder being checked.
     threshold : float, optional
-        The smallest cosine counted as the same space, by default 0.98.
+        The smallest cosine counted as the same space, by default 0.9.
     """
     if not -1.0 < threshold <= 1.0:
         raise ValueError(f"threshold must be in (-1, 1], got {threshold}")
@@ -209,7 +211,7 @@ def compare_signatures(
     if expected.dimension != actual.dimension:
         return outcome(
             False,
-            f"the encoder embeds into {actual.dimension} dimensions, but the saved "
+            f"the embedder embeds into {actual.dimension} dimensions, but the saved "
             f"vectors have {expected.dimension}",
         )
     cosines = _row_cosines(expected.vectors, actual.vectors)
@@ -217,30 +219,30 @@ def compare_signatures(
     if cosines[worst] < threshold:
         return outcome(
             False,
-            f"the encoder does not match the saved one: the cosine similarity of "
+            f"the embedder does not match the saved one: the cosine similarity of "
             f"{expected.probes[worst]!r} is {cosines[worst]:.3f}, below {threshold}",
             cosines,
         )
     return outcome(
         True,
-        f"the encoder matches, with a minimum cosine of {cosines.min():.4f}",
+        f"the embedder matches, with a minimum cosine of {cosines.min():.4f}",
         cosines,
     )
 
 
-def check_encoder(
-    encoder, expected: EncoderSignature, threshold: float = DEFAULT_THRESHOLD
+def check_embedder(
+    embedder, expected: EmbedderSignature, threshold: float = DEFAULT_THRESHOLD
 ) -> SignatureComparison:
-    """Embed a saved signature's probes with an encoder and compare the results.
+    """Embed a saved signature's probes with an embedder and compare the results.
 
     Parameters
     ----------
-    encoder : TextEmbedderProtocol
-        The encoder to check.
-    expected : EncoderSignature
+    embedder : TextEmbedderProtocol
+        The embedder to check.
+    expected : EmbedderSignature
         The saved signature.
     threshold : float, optional
-        The smallest cosine counted as the same space, by default 0.98.
+        The smallest cosine counted as the same space, by default 0.9.
 
     Returns
     -------
@@ -248,5 +250,5 @@ def check_encoder(
         Call ``raise_if_incompatible`` to turn a mismatch into an error.
     """
     return compare_signatures(
-        expected, compute_signature(encoder, expected.probes), threshold
+        expected, compute_signature(embedder, expected.probes), threshold
     )

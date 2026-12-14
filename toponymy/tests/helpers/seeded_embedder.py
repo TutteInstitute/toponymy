@@ -3,10 +3,10 @@ import zlib
 import numpy as np
 
 
-class SeededEncoder:
+class SeededEmbedder:
     """Embeds each text as a random vector seeded by the salt and the text.
 
-    Two encoders with the same salt agree, with different salts they embed into
+    Two embedders with the same salt agree, with different salts they embed into
     unrelated spaces, and ``noise`` makes a slightly different copy.
     """
 

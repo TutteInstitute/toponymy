@@ -1,7 +1,7 @@
-"""An encoder held in the store, with what is needed to recognise it later.
+"""An embedder held in the store, with what is needed to recognise it later.
 
-An ``EncoderEntry`` is a corpus entry whose value is a model, anything with
-``encode``. It keeps the signature of that model (see ``encoder_signature``), a
+An ``EmbedderEntry`` is a corpus entry whose value is a model, anything with
+``encode``. It keeps the signature of that model (see ``embedder_signature``), a
 few facts about it that are safe to save, and a description from the user. The
 model itself is never saved: after a load the entry is empty but still carries the
 signature, and binding a model checks it against that signature.
@@ -14,12 +14,12 @@ import warnings
 from typing import Any, Dict, Optional
 
 from toponymy.annotation import CorpusEntry, EntryState
-from toponymy.encoder_signature import (
+from toponymy.embedder_signature import (
     DEFAULT_THRESHOLD,
-    EncoderMismatchError,
-    EncoderSignature,
+    EmbedderMismatchError,
+    EmbedderSignature,
     SignatureComparison,
-    check_encoder,
+    check_embedder,
     compute_signature,
 )
 
@@ -50,7 +50,7 @@ def _without_credentials(url: str) -> str:
     return _CREDENTIALS.sub(lambda match: match.group(1) or "", url)
 
 
-def extract_encoder_metadata(model: Any) -> Dict[str, str]:
+def extract_embedder_metadata(model: Any) -> Dict[str, str]:
     """Facts about a model that help a person recognise it later.
 
     Only the class, a model name and a URL or host are looked for, and only on a
@@ -61,7 +61,7 @@ def extract_encoder_metadata(model: Any) -> Dict[str, str]:
     Parameters
     ----------
     model : Any
-        An encoder.
+        An embedder.
 
     Returns
     -------
@@ -87,8 +87,8 @@ def extract_encoder_metadata(model: Any) -> Dict[str, str]:
     return metadata
 
 
-class EncoderEntry(CorpusEntry):
-    """A named encoder, with its signature, metadata and a description.
+class EmbedderEntry(CorpusEntry):
+    """A named embedder, with its signature, metadata and a description.
 
     The value is the model itself, so an annotator that reads this entry gets
     something it can call ``encode`` on, and the entry passes ``encode`` through
@@ -104,17 +104,17 @@ class EncoderEntry(CorpusEntry):
     name : str
         The entry's name in the store.
     model : Any, optional
-        An encoder. If None the entry starts empty.
+        An embedder. If None the entry starts empty.
     description : str, optional
         Anything the user wants to remember about the model.
-    signature : EncoderSignature, optional
+    signature : EmbedderSignature, optional
         The saved signature of an entry that is being restored.
     metadata : dict of str to str, optional
         The saved metadata of an entry that is being restored. If a model is given
         and this is not, it is taken from the model.
     """
 
-    # TODO: change this to kind = "encoder" once the executor changes of #273 are in.
+    # TODO: change this to kind = "embedder" once the executor changes of #273 are in.
     # It is "corpus" for now so that inputs that read corpus entries read this one
     # without changes to the executor, which is being rewritten. The kind will need an
     # input spec that reads it and entries in the executor's kind tables, and a
@@ -125,7 +125,7 @@ class EncoderEntry(CorpusEntry):
         model: Any = None,
         *,
         description: Optional[str] = None,
-        signature: Optional[EncoderSignature] = None,
+        signature: Optional[EmbedderSignature] = None,
         metadata: Optional[Dict[str, str]] = None,
     ) -> None:
         super().__init__(name)
@@ -134,11 +134,11 @@ class EncoderEntry(CorpusEntry):
         self.metadata: Dict[str, str] = dict(metadata) if metadata is not None else {}
         if model is not None:
             if metadata is None:
-                self.metadata = extract_encoder_metadata(model)
+                self.metadata = extract_embedder_metadata(model)
             self.bind(model)
 
     @property
-    def signature(self) -> Optional[EncoderSignature]:
+    def signature(self) -> Optional[EmbedderSignature]:
         """The signature the entry checks models against, None until it has one."""
         return self._signature
 
@@ -157,12 +157,12 @@ class EncoderEntry(CorpusEntry):
         Parameters
         ----------
         model : Any
-            An encoder.
+            An embedder.
         threshold : float, optional
             The smallest cosine counted as the same space, by default 0.9.
         on_mismatch : {"raise", "warn"}, optional
             What to do if the model does not match. "raise" raises
-            ``EncoderMismatchError`` and leaves the entry as it was. "warn" warns
+            ``EmbedderMismatchError`` and leaves the entry as it was. "warn" warns
             and binds the model anyway, keeping the saved signature.
 
         Returns
@@ -178,11 +178,11 @@ class EncoderEntry(CorpusEntry):
             self._signature = compute_signature(model)
             CorpusEntry.write(self, model)
             return None
-        comparison = check_encoder(model, self._signature, threshold)
+        comparison = check_embedder(model, self._signature, threshold)
         if not comparison.compatible:
-            message = f"encoder {self.name!r}: {comparison.reason}"
+            message = f"embedder {self.name!r}: {comparison.reason}"
             if on_mismatch == "raise":
-                raise EncoderMismatchError(message)
+                raise EmbedderMismatchError(message)
             warnings.warn(message, stacklevel=2)
         CorpusEntry.write(self, model)
         return comparison
@@ -195,8 +195,8 @@ class EncoderEntry(CorpusEntry):
         """Pass ``encode`` through to the model."""
         if self.state is not EntryState.COMPUTED:
             raise RuntimeError(
-                f"encoder {self.name!r} has no model bound (it is {self.state.value}); "
-                "bind one with Store.add_encoder or EncoderEntry.bind"
+                f"embedder {self.name!r} has no model bound (it is {self.state.value}); "
+                "bind one with Store.add_embedder or EmbedderEntry.bind"
             )
         return self.value.encode(texts, *args, **kwargs)
 
@@ -210,14 +210,14 @@ class EncoderEntry(CorpusEntry):
         }
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "EncoderEntry":
+    def from_dict(cls, data: Dict[str, Any]) -> "EmbedderEntry":
         """An empty entry that remembers what ``to_dict`` saved."""
         signature = data.get("signature")
         return cls(
             data["name"],
             description=data.get("description"),
             signature=(
-                None if signature is None else EncoderSignature.from_dict(signature)
+                None if signature is None else EmbedderSignature.from_dict(signature)
             ),
             metadata=data.get("metadata") or {},
         )
@@ -225,4 +225,4 @@ class EncoderEntry(CorpusEntry):
     def __repr__(self) -> str:
         model = self.metadata.get("model_name")
         detail = f", model={model!r}" if model else ""
-        return f"EncoderEntry(name={self.name!r}, state={self.state.value}{detail})"
+        return f"EmbedderEntry(name={self.name!r}, state={self.state.value}{detail})"
