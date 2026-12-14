@@ -197,8 +197,10 @@ jobs:
         RESULTS: ${{ join(needs.*.result, ' ') }}
       run: |
         echo "Results: $RESULTS"
+        # Anything but success or skipped counts, including "abandoned", which is what
+        # a matrix job gets when no runner ever picks it up; that leg never ran.
         for result in $RESULTS; do
-          if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
+          if [[ "$result" != "success" && "$result" != "skipped" ]]; then
             exit 1
           fi
         done
