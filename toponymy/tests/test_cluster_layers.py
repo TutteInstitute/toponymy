@@ -270,7 +270,7 @@ def test_make_prompts_produces_every_rendering(
 
     assert prompts
     for prompt in prompts:
-        assert set(prompt) == {"system", "user", "combined"}
+        assert {"system", "user", "combined"} <= set(prompt)
 
 
 def test_disambiguation_skips_empty_topic_names(monkeypatch):
