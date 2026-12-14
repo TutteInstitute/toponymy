@@ -15,6 +15,7 @@ from toponymy.annotation import (
     Annotator,
     Store,
     Executor,
+    Producer,
 )
 
 from toponymy.clustering import ToponymyClusterer, Clusterer
@@ -50,17 +51,10 @@ from toponymy._annotation_bridge import (
     has_stock_keyphrases,
     copy_topics_to_layers,
     copy_subtopics_to_layers,
+    copy_keyphrase_corpus_to_model,
+    has_producer_builder,
 )
 from toponymy._utils import handle_verbose_params
-
-
-def _exemplar_annotator_of(annotators):
-    for annotator in annotators:
-        if {"exemplars", "exemplar_original_indices"} <= set(annotator.outputs):
-            return annotator
-    raise ValueError(
-        "annotators must include one that outputs 'exemplars' and 'exemplar_original_indices'"
-    )
 
 
 def _with_null_topic(annotator, null_topic):
@@ -145,24 +139,25 @@ def _topic_name_vector(store, nodes, n_objects):
     return vector
 
 
-def _run_annotators(executor, runs):
-    """Runs each (annotator, nodes) pair, raising on the first that has failed nodes."""
-    for annotator, nodes in runs:
-        failures = executor.run(annotator, nodes=nodes)
+def _run_sources(executor, runs):
+    """Runs each (source, nodes) or (source, nodes, wiring) in order, raising on
+    the first that has failures.
+
+    ``nodes`` is None for all nodes, and for producers; ``wiring`` is a dict of
+    ``input_names`` / ``output_names``. A stand-in in fit until the executor
+    handles multi-source orchestration and failure reporting.
+    """
+    for source, nodes, *wiring in runs:
+        failures = executor.run(source, nodes=nodes, **(wiring[0] if wiring else {}))
         if failures:
-            node, reason = next(iter(failures.items()))
+            key, reason = next(iter(failures.items()))
             raise RuntimeError(
-                f"{type(annotator).__name__} failed for {len(failures)} node(s); "
-                f"first, {node}: {reason}"
+                f"{type(source).__name__} failed for {len(failures)} unit(s) or "
+                f"entr(ies); first, {key!r}: {reason}"
             )
 
 
 _KEYPHRASE_CORPUS = ("object_x_keyphrase_matrix", "keyphrase_list", "keyphrase_vectors")
-
-
-def _reads_keyphrase_corpus(annotator):
-    names = set(annotator.inputs) | set(getattr(annotator, "optional_inputs", ()))
-    return bool(names & set(_KEYPHRASE_CORPUS))
 
 
 class Toponymy:
@@ -195,13 +190,10 @@ class Toponymy:
         Whether to show progress bars and verbose output. If True, shows all output. If False, suppresses all output.
     show_progress_bars: bool, deprecated
         Deprecated. Use verbose instead.
-    annotators: List[Annotator], optional
-        The annotators to run, in order, over the whole cluster tree. They must include one that outputs
-        ``exemplars`` and ``exemplar_original_indices``. An annotator with ``role = "exemplar"`` and an unset
-        ``null_topic`` gets the mean of the embedding vectors. If None, the exemplars are made with the exemplar_method given to fit, using the
-        settings of the cluster layers.
-        They are run in order, and nothing else is: to have keyphrases, include the keyphrase producers (e.g. KeyphraseBuilder(),
-        KeyphraseVectorProducer(embedding_model)) and a keyphrase annotator. Neither exemplar_method nor keyphrase_method can be given.
+    sources: List[Annotator | Producer], optional
+        The annotators and producers to run over the whole cluster tree.
+        They are run in order, and nothing else is run and steps they don't cover are skipped. For example, to have keyphrases, include the keyphrase producers and a keyphrase annotator
+        KeyphraseVectorProducer(embedding_model)) and a keyphrase source. Neither exemplar_method nor keyphrase_method can be given.
     disambiguate: bool, optional
         Whether to rename topics whose names clash with others in the same layer. If True (the default),
         the topic namer writes ``draft_topic_names`` and the disambiguator turns them into ``topic_names``;
@@ -264,7 +256,7 @@ class Toponymy:
         clusterer: Clusterer = ToponymyClusterer(),
         layer_class: Type[ClusterLayer] = ClusterLayerText,
         prompt_template: Dict[str, Any] = PROMPT_TEMPLATES,
-        keyphrase_builder: KeyphraseBuilder = KeyphraseBuilder(),
+        keyphrase_builder: Optional[KeyphraseBuilder] = None,
         object_description: str = "objects",
         corpus_description: str = "collection of objects",
         lowest_detail_level: float = 0.0,
@@ -272,20 +264,22 @@ class Toponymy:
         exemplar_delimiters: List[str] = ['    * "', '"\n'],
         verbose: Optional[bool] = None,
         show_progress_bars: Optional[bool] = None,
-        annotators: Optional[List[Annotator]] = None,
+        sources: Optional[List[Annotator | Producer]] = None,
         disambiguate: bool = True,
     ):
         self.llm_wrapper = llm_wrapper
         self.embedding_model = text_embedding_model
         self.layer_class = layer_class
         self.clusterer = clusterer
-        self.keyphrase_builder = keyphrase_builder
+        self.keyphrase_builder = (
+            keyphrase_builder if keyphrase_builder is not None else KeyphraseBuilder()
+        )
         self.object_description = object_description
         self.corpus_description = corpus_description
         self.lowest_detail_level = lowest_detail_level
         self.highest_detail_level = highest_detail_level
         self.exemplar_delimiters = exemplar_delimiters
-        self.annotators = annotators
+        self.sources = sources
         self.disambiguate = disambiguate
         self.prompt_template = prompt_template
 
@@ -326,22 +320,20 @@ class Toponymy:
             layer.show_progress_bar = self.show_progress_bars
             layer.verbose = self.verbose
 
-    def _warn_about_custom_layers(self) -> None:
-        custom = sorted(
+    def _legacy_overrides(self) -> List[str]:
+        """The deprecated legacy overrides in use, by class name: layer classes that
+        override make_exemplar_texts or make_keyphrases, and a keyphrase builder
+        that can't run as a producer."""
+        legacy = sorted(
             {
                 type(layer).__name__
                 for layer in self.cluster_layers_
                 if not has_stock_exemplars(layer) or not has_stock_keyphrases(layer)
             }
         )
-        if custom:
-            warnings.warn(
-                f"Layer classes that override make_exemplar_texts or make_keyphrases "
-                f"({', '.join(custom)}) are deprecated and will be ignored in a future "
-                "release. Pass annotators to Toponymy instead.",
-                DeprecationWarning,
-                stacklevel=3,
-            )
+        if not has_producer_builder(self.keyphrase_builder):
+            legacy.append(type(self.keyphrase_builder).__name__)
+        return legacy
 
     def _compute_topic_sizes(self) -> List[List[int]]:
         """
@@ -361,24 +353,20 @@ class Toponymy:
 
     def _object_to_text_function(self):
         """The function that makes exemplar text from objects; None for text objects."""
-        if self.annotators is None:
-            source = self.cluster_layers_[0]
-        else:
-            source = _exemplar_annotator_of(self.annotators)
-        return getattr(source, "object_to_text_function", None)
+        return getattr(self.cluster_layers_[0], "object_to_text_function", None)
 
-    def _annotator_runs(self, embedding_vectors):
-        """The (annotator, nodes) pairs for the given annotators, with None for all nodes."""
+    def _source_runs(self, embedding_vectors):
+        """The (source, nodes) pairs for the given sources, with None for all nodes."""
         if not all(has_stock_exemplars(layer) for layer in self.cluster_layers_):
             raise ValueError(
-                "annotators cannot be used with layer classes that override make_exemplar_texts"
+                "sources cannot be used with layer classes that override make_exemplar_texts"
             )
         if not all(has_stock_keyphrases(layer) for layer in self.cluster_layers_):
             raise ValueError(
-                "annotators cannot be used with layer classes that override make_keyphrases"
+                "sources cannot be used with layer classes that override make_keyphrases"
             )
         null_topic = np.mean(embedding_vectors, axis=0)
-        return [(_with_null_topic(a, null_topic), None) for a in self.annotators]
+        return [(_with_null_topic(a, null_topic), None) for a in self.sources]
 
     def _exemplar_runs(
         self, objects, embedding_vectors, exemplar_method, non_text_objects
@@ -449,20 +437,37 @@ class Toponymy:
                     submodular_function=subtopic_method,
                 )
             runs.append((annotator, tree.layer(i)))
-        _run_annotators(executor, runs)
+        _run_sources(executor, runs)
         copy_subtopics_to_layers(self.store_, layers)
 
-    def _annotators_make(self, name):
-        """Whether the annotators given to the constructor output the named annotation."""
-        return self.annotators is not None and any(
-            name in annotator.outputs for annotator in self.annotators
-        )
+    def _build_legacy_keyphrase_corpus(self, objects, non_text_objects):
+        """Deprecated: a builder that can't produce fits the corpus itself. The
+        result is added to the store, so annotators read it as a produced one."""
+        texts = objects
+        if non_text_objects:
+            layer = self.cluster_layers_[0]
+            texts = [""] * len(objects)
+            for indices, exemplars in zip(layer.exemplar_indices, layer.exemplars):
+                for index, text in zip(indices, exemplars):
+                    texts[index] = text
+        matrix, keyphrases, vectors = self.keyphrase_builder.fit_transform(texts)
+        if vectors is None:
+            vectors = self.embedding_model.encode(
+                keyphrases, show_progress_bar=self.show_progress_bars
+            )
+        for name, value in (
+            ("object_x_keyphrase_matrix", matrix),
+            ("keyphrase_list", keyphrases),
+            ("keyphrase_vectors", vectors),
+        ):
+            self.store_.add(CorpusEntry(name, value))
+        copy_keyphrase_corpus_to_model(self.store_, self)
 
     def _produce_keyphrase_corpus(self, executor, objects, non_text_objects):
         """Adds the corpus texts to the store, then produces the keyphrase corpus.
 
         Sets ``object_x_keyphrase_matrix_``, ``keyphrase_list_`` and
-        ``keyphrase_vectors_`` from the store. Does nothing ``keyphrase_vectors`` is
+        ``keyphrase_vectors_`` from the store. Does nothing if ``keyphrase_vectors`` is
         already in the store (as a stand in for the rest of the keyphrase corpus data).
         """
         if "keyphrase_vectors" not in self.store_:
@@ -481,25 +486,32 @@ class Toponymy:
             else:
                 aligned_texts = objects
             self.store_.add(CorpusEntry("aligned_texts", aligned_texts))
-            executor.run(
-                self.keyphrase_builder, input_names={"objects": "aligned_texts"}
+            _run_sources(
+                executor,
+                [
+                    (
+                        self.keyphrase_builder,
+                        None,
+                        {"input_names": {"objects": "aligned_texts"}},
+                    ),
+                    (
+                        KeyphraseVectorProducer(
+                            self.embedding_model, verbose=self.verbose
+                        ),
+                        None,
+                    ),
+                ],
             )
-            executor.run(
-                KeyphraseVectorProducer(self.embedding_model, verbose=self.verbose)
-            )
-            self.object_x_keyphrase_matrix_ = (
-                self.store_.object_x_keyphrase_matrix.value
-            )
-            self.keyphrase_list_ = self.store_.keyphrase_list.value
-            self.keyphrase_vectors_ = self.store_.keyphrase_vectors.value
+        copy_keyphrase_corpus_to_model(self.store_, self)
 
-    def _annotate_keyphrases(
-        self, executor, objects, non_text_objects, keyphrase_method
-    ):
-        """Builds the keyphrase corpus, then makes each layer's keyphrases from it."""
+    def _annotate_keyphrases(self, executor, keyphrase_method):
+        """
+        Bridge to deprecated make_keyphrases in legacy pathway.
+
+        Makes each layer's keyphrases from the keyphrase corpus."""
 
         keyphrase_runs = self._keyphrase_runs(keyphrase_method)
-        _run_annotators(executor, keyphrase_runs)
+        _run_sources(executor, keyphrase_runs)
         if keyphrase_runs:
             copy_keyphrases_to_layers(self.store_, self.cluster_layers_)
         for layer in self.cluster_layers_:
@@ -539,10 +551,10 @@ class Toponymy:
             for density based clustering to be efficient (2-25).
         exemplar_method: str, Optional
             The method to use for generating exemplars. Default is "central". Other options are "facility_location", "saturated_coverage", and "random".
-            Cannot be combined with the annotators given to the constructor.
+            Cannot be combined with the sources.
         keyphrase_method: str, Optional
             The method to use for generating keyphrases. Default is "information_weighted". Other options are "saturated_coverage", "facility_location", "graph_cut", "central" and "bm25".
-            Cannot be combined with annotators given to the constructor that output ``keyphrases``.
+            Cannot be combined with sources.
         subtopic_method: str, Optional
             The method to use for choosing the subtopics of the topics above layer 0. Default is "central". Other options are "facility_location" and "saturated_coverage".
 
@@ -554,14 +566,14 @@ class Toponymy:
         self.clusterable_vectors_ = clusterable_vectors
         self.embedding_vectors_ = embedding_vectors
 
-        if self.annotators is not None and exemplar_method is not None:
-            raise ValueError("exemplar_method cannot be combined with annotators")
+        if self.sources is not None and exemplar_method is not None:
+            raise ValueError("exemplar_method cannot be combined with sources")
         if subtopic_method not in _SUBTOPIC_METHODS:
             raise ValueError(
                 f"Unknown subtopic_method {subtopic_method!r}; use one of {_SUBTOPIC_METHODS}"
             )
-        if self.annotators is not None and keyphrase_method is not None:
-            raise ValueError("keyphrase_method cannot be combined with annotators")
+        if self.sources is not None and keyphrase_method is not None:
+            raise ValueError("keyphrase_method cannot be combined with sources")
         keyphrase_method = keyphrase_method or "information_weighted"
 
         # Build our layers and cluster tree
@@ -614,62 +626,46 @@ class Toponymy:
             self.topic_summaries_: List[List[str]] = [[]] * len(self.cluster_layers_)
             self.topic_explanations_: List[List[str]] = [[]] * len(self.cluster_layers_)
 
-        detail_levels = np.linspace(
-            self.lowest_detail_level,
-            self.highest_detail_level,
-            len(self.cluster_layers_),
-        )
-
-        non_text_objects = self._object_to_text_function() is not None
-
         # Split into 3 paths
         # 1) run annotators+producers as given by the user
         # 2) run legacy functionality to support custom overrides (will be deprecated)
         # 3) run annotators+producers made from the parameters and settings from the user
-        legacy = not all(
-            has_stock_exemplars(layer) and has_stock_keyphrases(layer)
-            for layer in self.cluster_layers_
-        )
-        ## TODO: treat a keyphrase builder without a produce method as legacy
 
-        if self.annotators is not None:  # path 1
-            ## TODO: remove copying back to layers from this path
-            runs = self._annotator_runs(embedding_vectors)
-            _run_annotators(executor, runs)
-            copy_exemplars_to_layers(self.store_, self.cluster_layers_)
-            ## TODO: set the keyphrase corpus attributes if the producers made it
+        legacy = self._legacy_overrides()
+
+        if self.sources is not None and legacy:
+            raise ValueError(
+                "sources cannot be combined with legacy layer or keyphrase builder overrides. "
+                "Implement the customization as a source instead."
+            )
+
+        if self.sources is not None:  # path 1
+            runs = self._source_runs(embedding_vectors)
+            _run_sources(executor, runs)
+            if all(
+                name in self.store_
+                for name in ("exemplars", "exemplar_original_indices")
+            ):
+                copy_exemplars_to_layers(self.store_, self.cluster_layers_)
+            if all(name in self.store_ for name in _KEYPHRASE_CORPUS):
+                copy_keyphrase_corpus_to_model(self.store_, self)
             if "keyphrases" in self.store_:
                 copy_keyphrases_to_layers(self.store_, self.cluster_layers_)
         elif legacy:  # path 2
-            self._warn_about_custom_layers()
-            runs = self._exemplar_runs(
-                objects, embedding_vectors, exemplar_method, non_text_objects
+            warnings.warn(
+                f"Legacy overrides ({', '.join(legacy)}) are deprecated and will be "
+                "ignored in a future release: layer classes that override "
+                "make_exemplar_texts or make_keyphrases, and keyphrase builders "
+                "without a produce method. Pass sources to Toponymy instead.",
+                DeprecationWarning,
+                stacklevel=2,
             )
-            _run_annotators(executor, runs)
-            copy_exemplars_to_layers(self.store_, self.cluster_layers_)
-            copy_layers_to_store(
-                self.store_, self.cluster_layers_, "exemplars", "exemplars"
-            )
-            copy_layers_to_store(
-                self.store_,
-                self.cluster_layers_,
-                "exemplar_original_indices",
-                "exemplar_indices",
-            )
-            ## TODO: the legacy keyphrase builder route (fit_transform and copy to the store)
-            self._produce_keyphrase_corpus(executor, objects, non_text_objects)
-            self._annotate_keyphrases(
-                executor, objects, non_text_objects, keyphrase_method
-            )
-        else:  # path 3
-            ## TODO: remove copying back to layers from this path
+            non_text_objects = self._object_to_text_function() is not None
 
-            ## TODO: drop the legacy branches this path never reaches (in _exemplar_runs,
-            ## _annotate_keyphrases, and the layer -> store copies)
             runs = self._exemplar_runs(
                 objects, embedding_vectors, exemplar_method, non_text_objects
             )
-            _run_annotators(executor, runs)
+            _run_sources(executor, runs)
             copy_exemplars_to_layers(self.store_, self.cluster_layers_)
             copy_layers_to_store(
                 self.store_, self.cluster_layers_, "exemplars", "exemplars"
@@ -680,10 +676,23 @@ class Toponymy:
                 "exemplar_original_indices",
                 "exemplar_indices",
             )
-            self._produce_keyphrase_corpus(executor, objects, non_text_objects)
-            self._annotate_keyphrases(
-                executor, objects, non_text_objects, keyphrase_method
+            if has_producer_builder(self.keyphrase_builder):
+                self._produce_keyphrase_corpus(executor, objects, non_text_objects)
+            else:
+                self._build_legacy_keyphrase_corpus(objects, non_text_objects)
+            self._annotate_keyphrases(executor, keyphrase_method)
+        else:  # path 3
+            non_text_objects = self._object_to_text_function() is not None
+
+            ## TODO: drop the unreachable legacy branch in _exemplar_runs
+            runs = self._exemplar_runs(
+                objects, embedding_vectors, exemplar_method, non_text_objects
             )
+            _run_sources(executor, runs)
+            copy_exemplars_to_layers(self.store_, self.cluster_layers_)
+            self._produce_keyphrase_corpus(executor, objects, non_text_objects)
+            _run_sources(executor, self._keyphrase_runs(keyphrase_method))
+            copy_keyphrases_to_layers(self.store_, self.cluster_layers_)
 
         template = TopicNamerTemplate(
             object_description=self.object_description,

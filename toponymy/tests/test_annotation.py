@@ -1010,6 +1010,15 @@ def test_store_from_clusterer_adds_objects_and_vectors_when_given(
         )
 
 
+def test_store_from_clusterer_adds_the_objects_as_a_corpus_entry(
+    two_layer_clusterer, all_sentences
+):
+    store = Store.from_clusterer(two_layer_clusterer, iter(all_sentences))
+
+    assert store.objects.kind == "corpus"
+    assert store.objects.value == all_sentences
+
+
 def test_store_from_clusterer_accepts_any_iterable_of_objects(
     two_layer_clusterer, all_sentences
 ):

@@ -133,6 +133,19 @@ class TestKeyphraseBuilderProduce:
 
         assert produced["keyphrase_list"] == corpus["keyphrase_list"]
 
+    def test_declares_its_inputs_and_outputs(self, all_sentences):
+        produced = KeyphraseBuilder(n_jobs=1).produce(objects=all_sentences)
+
+        assert KeyphraseBuilder.inputs == ("objects",)
+        assert set(produced) == set(KeyphraseBuilder.outputs)
+
+    def test_does_not_mutate_the_objects(self, all_sentences):
+        objects = list(all_sentences)
+
+        KeyphraseBuilder(n_jobs=1).produce(objects=objects)
+
+        assert objects == all_sentences
+
 
 class TestKeyphraseVectorProducer:
     def test_embeds_every_keyphrase_in_order(self, corpus, embedder):
@@ -153,6 +166,14 @@ class TestKeyphraseVectorProducer:
         assert "keyphrase_vectors" in failures
         assert "keyphrase vectors for" in failures["keyphrase_vectors"]
         assert store.keyphrase_vectors.state is EntryState.FAILED
+
+    def test_declares_its_inputs_and_outputs(self, corpus, embedder):
+        produced = KeyphraseVectorProducer(embedder).produce(
+            keyphrase_list=corpus["keyphrase_list"]
+        )
+
+        assert KeyphraseVectorProducer.inputs == ("keyphrase_list",)
+        assert set(produced) == set(KeyphraseVectorProducer.outputs)
 
 
 def test_producers_write_the_corpus_through_the_executor(
