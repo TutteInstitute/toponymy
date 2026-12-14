@@ -317,6 +317,22 @@ class TestAuditFromTheStore:
         with pytest.raises(NotFittedError, match="fit it"):
             create_audit_df(SimpleNamespace(cluster_layers_=[]))
 
+    @pytest.mark.parametrize(
+        "audit",
+        [
+            create_audit_df,
+            create_comparison_df,
+            create_layer_summary_df,
+            create_keyphrase_analysis_df,
+            lambda model: get_cluster_details(model, 0, 0),
+            lambda model: get_cluster_documents(model, 0, 0, []),
+        ],
+    )
+    def test_a_model_without_a_store_is_still_caught_as_an_attribute_error(self, audit):
+        # A model without cluster_layers_ used to raise AttributeError
+        with pytest.raises(AttributeError):
+            audit(SimpleNamespace())
+
     def test_nodes_without_computed_values_give_empty_fields(self):
         model = MockToponymyModel()
         store = model.store_
