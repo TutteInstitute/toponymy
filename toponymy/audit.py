@@ -1,10 +1,47 @@
 """
 Audit functionality for Toponymy - Compare intermediate results with LLM outputs
 for transparency and debugging purposes.
+
+The audit reads the annotation store of a fitted Toponymy model, ``store_``, rather
+than its cluster layers.
 """
 
 import pandas as pd
 from typing import Optional, List, Dict, Union
+
+from sklearn.exceptions import NotFittedError
+
+from toponymy.annotation import NodeId
+
+
+def _store_of(toponymy_instance):
+    store = getattr(toponymy_instance, "store_", None)
+    if store is None:
+        raise NotFittedError(
+            "the Toponymy model has no annotation store; fit it before auditing it"
+        )
+    return store
+
+
+def _layer_nodes(store, layer_index: int):
+    """The nodes of one layer, in cluster order; negative indices count from the top."""
+    layer_ids = list(store.tree.layer_ids)
+    return tuple(store.tree.layer(layer_ids[layer_index]))
+
+
+def _computed(store, name: str, nodes) -> Dict:
+    """The computed values of a store annotation for the nodes, {} if it isn't there."""
+    if name not in store:
+        return {}
+    return dict(store[name].computed(nodes))
+
+
+def _document_indices(store, nodes) -> Dict:
+    """The sorted positions in the corpus of each node's documents."""
+    return {
+        node: sorted(int(i) for i in indices)
+        for node, indices in _computed(store, "cluster_object_indices", nodes).items()
+    }
 
 
 def create_cluster_audit_df(
@@ -33,40 +70,33 @@ def create_cluster_audit_df(
     Returns:
         pd.DataFrame with audit information
     """
-    layer = toponymy_instance.cluster_layers_[layer_index]
+    store = _store_of(toponymy_instance)
+    nodes = _layer_nodes(store, layer_index)
+    names = _computed(store, "topic_names", nodes)
+    all_keyphrases = _computed(store, "keyphrases", nodes)
+    all_exemplars = _computed(store, "exemplars", nodes)
+    all_subtopics = _computed(store, "subtopics", nodes)
+    all_prompts = _computed(store, "prompts", nodes)
+    all_document_indices = _document_indices(store, nodes)
 
     audit_data = []
 
-    for cluster_idx in range(len(layer.topic_names)):
+    for node in nodes:
+        cluster_idx = node.cluster
+
         # Extract intermediate data
-        keyphrases = (
-            layer.keyphrases[cluster_idx] if cluster_idx < len(layer.keyphrases) else []
-        )
-        exemplars = (
-            layer.exemplars[cluster_idx] if cluster_idx < len(layer.exemplars) else []
-        )
+        keyphrases = list(all_keyphrases.get(node, []))
+        exemplars = list(all_exemplars.get(node, []))
 
-        # Handle subtopics (only available for layers > 0)
-        subtopics = []
-        if (
-            hasattr(layer, "subtopics")
-            and layer.subtopics
-            and cluster_idx < len(layer.subtopics)
-        ):
-            subtopics = layer.subtopics[cluster_idx]
+        # Subtopics are only available for layers above the first
+        subtopics = list(all_subtopics.get(node, []))
 
-        # Count documents in cluster
-        num_docs = (layer.cluster_labels == cluster_idx).sum()
+        # Documents in the cluster
+        document_indices = all_document_indices.get(node, [])
+        num_docs = len(document_indices)
 
-        # Get prompt info
-        prompt = ""
-        if hasattr(layer, "prompts") and cluster_idx < len(layer.prompts):
-            prompt = str(layer.prompts[cluster_idx])
-
-        # Get document indices for this cluster
-        document_indices = [
-            i for i, label in enumerate(layer.cluster_labels) if label == cluster_idx
-        ]
+        # The store keeps prompts only if something recorded them
+        prompt = str(all_prompts[node]) if node in all_prompts else ""
 
         # Build the audit row data
         row_data = {
@@ -85,11 +115,7 @@ def create_cluster_audit_df(
             # LLM input/output
             "prompt_preview": prompt[:500] + "..." if len(prompt) > 500 else prompt,
             "prompt_length": len(prompt),
-            "llm_topic_name": (
-                layer.topic_names[cluster_idx]
-                if cluster_idx < len(layer.topic_names)
-                else ""
-            ),
+            "llm_topic_name": names.get(node, ""),
             # Document traceability
             "document_indices": document_indices,
         }
@@ -154,7 +180,7 @@ def create_audit_df(
 
     # Audit all layers
     all_layers = []
-    for layer_idx in range(len(toponymy_instance.cluster_layers_)):
+    for layer_idx in range(len(list(_store_of(toponymy_instance).tree.layer_ids))):
         layer_df = create_cluster_audit_df(
             toponymy_instance,
             layer_idx,
@@ -218,19 +244,22 @@ def create_keyphrase_analysis_df(
     Returns:
         pd.DataFrame showing keyphrase to topic name mapping
     """
-    layer = toponymy_instance.cluster_layers_[layer_index]
+    store = _store_of(toponymy_instance)
+    nodes = _layer_nodes(store, layer_index)
+    names = _computed(store, "topic_names", nodes)
+    all_keyphrases = _computed(store, "keyphrases", nodes)
 
     keyphrase_data = []
 
-    for cluster_idx in range(len(layer.topic_names)):
-        if cluster_idx < len(layer.keyphrases):
-            keyphrases = layer.keyphrases[cluster_idx]
-            topic_name = layer.topic_names[cluster_idx]
+    for node in nodes:
+        if node in all_keyphrases:
+            keyphrases = all_keyphrases[node]
+            topic_name = names.get(node, "")
 
             for kp in keyphrases[:10]:  # Top 10 keyphrases per cluster
                 keyphrase_data.append(
                     {
-                        "cluster_id": cluster_idx,
+                        "cluster_id": node.cluster,
                         "keyphrase": kp,
                         "llm_topic_name": topic_name,
                         "keyphrase_in_topic": kp.lower() in topic_name.lower(),
@@ -250,18 +279,18 @@ def create_layer_summary_df(toponymy_instance) -> pd.DataFrame:
     Returns:
         pd.DataFrame with layer-level statistics
     """
+    store = _store_of(toponymy_instance)
     summary_data = []
 
-    for layer_idx, layer in enumerate(toponymy_instance.cluster_layers_):
-        # Count unique clusters (excluding -1 for unclustered)
-        unique_clusters = len(set(layer.cluster_labels)) - (
-            1 if -1 in layer.cluster_labels else 0
-        )
+    for layer_idx in range(len(list(store.tree.layer_ids))):
+        nodes = _layer_nodes(store, layer_idx)
+        document_indices = _document_indices(store, nodes)
+        names = _computed(store, "topic_names", nodes)
 
-        # Calculate average cluster size
-        cluster_sizes = [
-            (layer.cluster_labels == i).sum() for i in range(unique_clusters)
-        ]
+        # Clusters are the nodes of the layer; unclustered documents are in none
+        unique_clusters = len(nodes)
+        cluster_sizes = [len(document_indices.get(node, [])) for node in nodes]
+        topic_names = [names.get(node, "") for node in nodes]
 
         summary_data.append(
             {
@@ -272,11 +301,9 @@ def create_layer_summary_df(toponymy_instance) -> pd.DataFrame:
                 ),
                 "min_cluster_size": min(cluster_sizes) if cluster_sizes else 0,
                 "max_cluster_size": max(cluster_sizes) if cluster_sizes else 0,
-                "unique_topic_names": len(set(layer.topic_names)),
-                "duplicate_topic_names": len(layer.topic_names)
-                - len(set(layer.topic_names)),
-                "has_subtopics": hasattr(layer, "subtopics")
-                and layer.subtopics is not None,
+                "unique_topic_names": len(set(topic_names)),
+                "duplicate_topic_names": len(topic_names) - len(set(topic_names)),
+                "has_subtopics": bool(_computed(store, "subtopics", nodes)),
             }
         )
 
@@ -301,7 +328,7 @@ def export_audit_excel(toponymy_instance, filename: str = "toponymy_audit.xlsx")
         full_audit_df.to_excel(writer, sheet_name="Full Audit", index=False)
 
         # Comparison for each layer
-        for layer_idx in range(len(toponymy_instance.cluster_layers_)):
+        for layer_idx in range(len(list(_store_of(toponymy_instance).tree.layer_ids))):
             comparison_df = create_comparison_df(toponymy_instance, layer_idx)
             comparison_df.to_excel(
                 writer, sheet_name=f"Layer {layer_idx} Comparison", index=False
@@ -346,12 +373,13 @@ def get_cluster_documents(
         >>> for idx, text in zip(cluster_docs['indices'][:3], cluster_docs['texts'][:3]):
         ...     print(f"Doc {idx}: {text[:50]}...")
     """
-    layer = toponymy_instance.cluster_layers_[layer_index]
+    store = _store_of(toponymy_instance)
+    layer_id = list(store.tree.layer_ids)[layer_index]
 
     # Get all document indices for this cluster
-    doc_indices = [
-        i for i, label in enumerate(layer.cluster_labels) if label == cluster_id
-    ]
+    node = NodeId(layer_id, cluster_id)
+    doc_indices = _document_indices(store, [node]) if node in store.tree else {}
+    doc_indices = doc_indices.get(node, [])
 
     # Apply max_docs limit if specified
     if max_docs and len(doc_indices) > max_docs:
@@ -379,35 +407,40 @@ def get_cluster_details(toponymy_instance, layer_index: int, cluster_id: int) ->
     Returns:
         Dictionary with detailed cluster information
     """
-    layer = toponymy_instance.cluster_layers_[layer_index]
+    store = _store_of(toponymy_instance)
+    layer_id = list(store.tree.layer_ids)[layer_index]
+    node = NodeId(layer_id, cluster_id)
+    nodes = [node] if node in store.tree else []
+
+    names = _computed(store, "topic_names", nodes)
+    document_indices = _document_indices(store, nodes)
 
     details = {
         "layer": layer_index,
         "cluster_id": cluster_id,
-        "num_documents": (layer.cluster_labels == cluster_id).sum(),
-        "topic_name": (
-            layer.topic_names[cluster_id]
-            if cluster_id < len(layer.topic_names)
-            else "N/A"
-        ),
+        "num_documents": len(document_indices.get(node, [])),
+        "topic_name": names.get(node, "N/A"),
     }
 
     # Add intermediate data
-    if cluster_id < len(layer.keyphrases):
-        details["keyphrases"] = layer.keyphrases[cluster_id]
+    keyphrases = _computed(store, "keyphrases", nodes)
+    if node in keyphrases:
+        details["keyphrases"] = keyphrases[node]
 
-    if cluster_id < len(layer.exemplars):
-        details["exemplars"] = layer.exemplars[cluster_id]
-        details["exemplar_indices"] = layer.exemplar_indices[cluster_id]
+    exemplars = _computed(store, "exemplars", nodes)
+    if node in exemplars:
+        details["exemplars"] = exemplars[node]
+        details["exemplar_indices"] = _computed(
+            store, "exemplar_original_indices", nodes
+        ).get(node, [])
 
-    if (
-        hasattr(layer, "subtopics")
-        and layer.subtopics
-        and cluster_id < len(layer.subtopics)
-    ):
-        details["subtopics"] = layer.subtopics[cluster_id]
+    subtopics = _computed(store, "subtopics", nodes)
+    if node in subtopics:
+        details["subtopics"] = subtopics[node]
 
-    if hasattr(layer, "prompts") and cluster_id < len(layer.prompts):
-        details["prompt"] = layer.prompts[cluster_id]
+    # The store keeps prompts only if something recorded them
+    prompts = _computed(store, "prompts", nodes)
+    if node in prompts:
+        details["prompt"] = prompts[node]
 
     return details

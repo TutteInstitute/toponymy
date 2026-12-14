@@ -6,6 +6,7 @@ import scipy.sparse
 
 from toponymy._annotation_bridge import copy_layers_to_store
 from toponymy.annotation import Annotation, Store, AnnotationTree
+from toponymy.audit import create_audit_df
 from toponymy.cluster_layer import ClusterLayerSummaryText, ClusterLayerText
 from toponymy.clustering import build_cluster_tree, centroids_from_labels
 from toponymy.exemplar_texts import DiverseExemplarAnnotator, diverse_exemplars
@@ -431,6 +432,17 @@ def test_fit_with_the_summary_layer_names_and_summarizes_every_topic(
         # A topic named from its only child inherits the child's summary too
         assert all(summary.startswith("Summary of Topic") for summary in summaries)
         assert all(text.startswith("Analysis of Topic") for text in explanations)
+
+    # The audit reads the same results from the store as the layers hold
+    audit_df = create_audit_df(model)
+    for layer_id, layer in enumerate(model.cluster_layers_):
+        rows = audit_df[audit_df["layer"] == layer_id]
+        assert rows["llm_topic_name"].tolist() == layer.topic_names
+        assert rows["all_keyphrases"].tolist() == [
+            list(map(str, phrases)) for phrases in layer.keyphrases
+        ]
+        assert rows["num_exemplars"].tolist() == [len(e) for e in layer.exemplars]
+        assert rows["num_documents"].tolist() == model.topic_sizes_[layer_id]
     assert set(namer.max_tokens_seen) - {1024} == {2048}
 
 
