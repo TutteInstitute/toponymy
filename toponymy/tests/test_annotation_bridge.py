@@ -805,7 +805,7 @@ class TestFitWithSources:
         try:
             model = make_model(sources=[DiverseExemplarAnnotator()])
             with pytest.raises(
-                ValueError, match="sources cannot be used with layer classes"
+                ValueError, match="sources cannot be combined with legacy"
             ):
                 model.fit(all_sentences, object_vectors, clusterable_vectors)
         finally:
