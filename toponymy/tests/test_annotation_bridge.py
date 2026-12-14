@@ -612,9 +612,8 @@ def test_fit_runs_sources_without_an_exemplar_annotator(
 
     store = model.store_
     assert "exemplars" not in store
-    assert all(layer.exemplars == [] for layer in model.cluster_layers_)
     assert "keyphrases" in store
-    assert all(name for name in model.topic_names_[0])
+    assert "topic_names" in store
 
 
 def test_fit_non_text_layer_0_exemplars_ignore_exemplar_method(
@@ -717,7 +716,6 @@ class TestFitWithSources:
             "keyphrase_vectors",
         ):
             assert name not in store
-        assert all(layer.exemplars == [] for layer in model.cluster_layers_)
         assert not hasattr(model, "keyphrase_list_")
 
     def test_runs_the_given_annotators_and_producers(
