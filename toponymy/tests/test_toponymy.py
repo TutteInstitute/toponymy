@@ -621,3 +621,13 @@ def test_toponymy_default_template_keeps_prefit_layer_template(
     )
 
     assert _fit_until_layer_setup(model, monkeypatch) is layer_template
+
+
+def test_default_clusterer_and_keyphrase_builder_are_not_shared(llm, embedder):
+    first = Toponymy(llm, embedder, verbose=False)
+    second = Toponymy(llm, embedder, verbose=False)
+
+    assert isinstance(first.clusterer, ToponymyClusterer)
+    assert isinstance(first.keyphrase_builder, KeyphraseBuilder)
+    assert first.clusterer is not second.clusterer
+    assert first.keyphrase_builder is not second.keyphrase_builder

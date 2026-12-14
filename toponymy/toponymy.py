@@ -253,7 +253,7 @@ class Toponymy:
         self,
         llm_wrapper: LLMWrapper,
         text_embedding_model: TextEmbedderProtocol,
-        clusterer: Clusterer = ToponymyClusterer(),
+        clusterer: Optional[Clusterer] = None,
         layer_class: Type[ClusterLayer] = ClusterLayerText,
         prompt_template: Dict[str, Any] = PROMPT_TEMPLATES,
         keyphrase_builder: Optional[KeyphraseBuilder] = None,
@@ -270,7 +270,7 @@ class Toponymy:
         self.llm_wrapper = llm_wrapper
         self.embedding_model = text_embedding_model
         self.layer_class = layer_class
-        self.clusterer = clusterer
+        self.clusterer = clusterer if clusterer is not None else ToponymyClusterer()
         self.keyphrase_builder = (
             keyphrase_builder if keyphrase_builder is not None else KeyphraseBuilder()
         )
