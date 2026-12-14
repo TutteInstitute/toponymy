@@ -76,7 +76,37 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       changed-notebooks: ${{ steps.notebooks.outputs.changed-notebooks }}
+      test-matrix: ${{ steps.matrix.outputs.test-matrix }}
     steps:
+    # PRs into the annotation integration branch run a lean matrix, with Ollama
+    # on one job only; everything else runs the full matrix.
+    - name: Select test matrix
+      id: matrix
+      env:
+        LEAN: ${{ github.event_name == 'pull_request' && github.base_ref == 'annotation' }}
+      run: |
+        python3 - <<'PY'
+        import json
+        import os
+
+        if os.environ["LEAN"] == "true":
+            include = [
+                {"image-name": "ubuntu-latest", "python-version": "3.11", "install-ollama": True},
+                {"image-name": "ubuntu-latest", "python-version": "3.15", "install-ollama": False},
+                {"image-name": "windows-latest", "python-version": "3.13", "install-ollama": False},
+                {"image-name": "macos-latest", "python-version": "3.13", "install-ollama": False},
+            ]
+        else:
+            include = [
+                {"image-name": image, "python-version": version, "install-ollama": True}
+                for image in ("ubuntu-latest", "windows-latest", "macos-latest", "ubuntu-26.04-arm")
+                for version in ("3.11", "3.12", "3.13", "3.14", "3.15")
+            ]
+        matrix = json.dumps({"include": include})
+        print(f"Test matrix: {matrix}")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"test-matrix={matrix}\n")
+        PY
     - name: Checkout PR history
       if: github.event_name == 'pull_request'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,13 +146,12 @@ jobs:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || inputs.run-platform-tests
     strategy:
       fail-fast: false
-      matrix:
-        image-name: [ubuntu-latest, windows-latest, macos-latest, ubuntu-26.04-arm]
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+      matrix: ${{ fromJSON(needs.PrepareTests.outputs.test-matrix) }}
     uses: ./.github/workflows/test-job.yml
     with:
       image-name: ${{ matrix.image-name }}
       python-version: ${{ matrix.python-version }}
+      install-ollama: ${{ matrix.install-ollama }}
       suite: pr
       includeReleaseCandidates: ${{ inputs.includeReleaseCandidates || false }}
       changed-notebooks: ${{ needs.PrepareTests.outputs.changed-notebooks }}
@@ -151,3 +180,25 @@ jobs:
       includeReleaseCandidates: ${{ inputs.includeReleaseCandidates || false }}
     secrets:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+  # The single check to require in branch rules, so the matrix can change
+  # without leaving a required check that never reports.
+  ci-pass:
+    name: ci-pass
+    if: always()
+    needs:
+    - CheckBlackFormatting
+    - PrepareTests
+    - RunAllTests-run_platform_tests
+    runs-on: ubuntu-latest
+    steps:
+    - name: Check results
+      env:
+        RESULTS: ${{ join(needs.*.result, ' ') }}
+      run: |
+        echo "Results: $RESULTS"
+        for result in $RESULTS; do
+          if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
+            exit 1
+          fi
+        done

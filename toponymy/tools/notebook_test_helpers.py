@@ -44,8 +44,12 @@ def get_test_ollama_model() -> str | None:
     Locally, looks for family matches from OLLAMA_LOCAL_FAMILIES.
     """
 
-    response = httpx.get("http://localhost:11434/api/tags", timeout=2.0)
-    response.raise_for_status()
+    try:
+        response = httpx.get("http://localhost:11434/api/tags", timeout=2.0)
+        response.raise_for_status()
+    except httpx.HTTPError:
+        # No Ollama server running, so no model is available.
+        return None
     available = [m["name"] for m in response.json().get("models", [])]
 
     if os.getenv("CI", "").lower() in {"true", "1"}:

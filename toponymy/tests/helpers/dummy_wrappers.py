@@ -52,7 +52,8 @@ class CountingNamer(DummySingleWrapper):
         self.prompts.append(prompt)
         call = next(self.calls)
         failed = call in self.fail_calls
-        text = "\n".join(prompt.values())
+        # A prompt also carries the json_schema of the reply, which is not text
+        text = "\n".join(value for value in prompt.values() if isinstance(value, str))
         if "new_topic_name_mapping" in text:
             self.disambiguation_prompts.append(prompt)
             n_topics = max(int(i) for i in re.findall(r'^"(\d+)\. ', text, re.M))

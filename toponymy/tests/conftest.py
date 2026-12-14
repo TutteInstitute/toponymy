@@ -199,9 +199,9 @@ def mock_data():
     return make_mock_data()
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture(scope="session")
 def embedder():
-    """Fixture for the sentence transformer embedder."""
+    """Fixture for the sentence transformer embedder, loaded once per session."""
     return SentenceTransformer("all-MiniLM-L6-v2")
 
 

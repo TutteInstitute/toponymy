@@ -334,6 +334,9 @@ def test_run_notebook_captures_logs_on_failure(tmp_path):
 
 def test_openainamer_fallback_to_notebook_mock(notebook_testing_env, monkeypatch):
     """When NOTEBOOK_TESTING=true, OpenAINamer should fallback to NotebookOpenAINamerMock which returns OllamaNamer."""
+    model = get_test_ollama_model()
+    if model is None:
+        pytest.skip("No Ollama test model available for the notebook mock")
     # test fallback case
     namer = OpenAINamer()
     assert isinstance(namer, LiteLLMNamer)
