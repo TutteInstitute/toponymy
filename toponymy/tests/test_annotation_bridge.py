@@ -667,7 +667,7 @@ def test_fit_non_text_layer_0_exemplars_ignore_exemplar_method(
     for cluster_idx, cluster_exemplars in enumerate(layer.exemplars):
         for index, text in zip(layer.exemplar_indices[cluster_idx], cluster_exemplars):
             legacy_texts[index] = text
-    with pytest.warns(FutureWarning):
+    with pytest.warns(DeprecationWarning):
         legacy_builder = KeyphraseBuilder(n_jobs=1)
     matrix, keyphrases, _ = legacy_builder.fit_transform(legacy_texts)
     assert model.store_.keyphrase_list.value == keyphrases
@@ -945,7 +945,7 @@ class TestFitLegacyPath:
         object_vectors,
         clusterable_vectors,
     ):
-        with pytest.warns(FutureWarning, match="KeyphraseCorpusProducer"):
+        with pytest.warns(DeprecationWarning, match="KeyphraseCorpusProducer"):
             builder = KeyphraseBuilder(n_jobs=1)
         model = Toponymy(
             llm,

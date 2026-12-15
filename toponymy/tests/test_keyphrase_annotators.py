@@ -110,7 +110,7 @@ def as_lists(layers_keyphrases):
 
 class TestKeyphraseCorpusProducer:
     def test_matches_the_legacy_builder(self, all_sentences, corpus):
-        with pytest.warns(FutureWarning, match="KeyphraseCorpusProducer"):
+        with pytest.warns(DeprecationWarning, match="KeyphraseCorpusProducer"):
             builder = KeyphraseBuilder(n_jobs=1)
         matrix, keyphrases, _ = builder.fit_transform(all_sentences)
 
@@ -259,7 +259,7 @@ def test_producers_write_the_corpus_through_the_executor(
 
 
 def test_keyphrase_builder_is_deprecated():
-    with pytest.warns(FutureWarning, match="KeyphraseCorpusProducer"):
+    with pytest.warns(DeprecationWarning, match="KeyphraseCorpusProducer"):
         KeyphraseBuilder()
 
 
@@ -385,6 +385,34 @@ class TestEveryKeyphraseAnnotator:
         instead of silently binding to n_keyphrases"""
         with pytest.raises(TypeError):
             annotator_class(object())
+
+    @every_annotator
+    @pytest.mark.parametrize(
+        "change, match",
+        [
+            (
+                lambda c: {**c, "keyphrase_vectors": c["keyphrase_vectors"][:-1]},
+                "keyphrase vectors for",
+            ),
+            (lambda c: {**c, "keyphrase_list": c["keyphrase_list"][:-1]}, "columns"),
+            (
+                lambda c: {
+                    **c,
+                    "keyphrase_list": [c["keyphrase_list"][0]]
+                    * len(c["keyphrase_list"]),
+                },
+                "duplicate",
+            ),
+        ],
+        ids=["short vectors", "short list", "duplicates"],
+    )
+    def test_rejects_a_mismatched_corpus(self, annotator_class, corpus, change, match):
+        indices = {NodeId(0, 0): np.arange(5), NodeId(0, 1): np.arange(5, 10)}
+
+        with pytest.raises(ValueError, match=match):
+            annotator_class().annotate(
+                tuple(indices), cluster_object_indices=indices, **change(corpus)
+            )
 
 
 # algorithm-specific tests
