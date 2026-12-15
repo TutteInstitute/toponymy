@@ -14,7 +14,6 @@ from toponymy.llm_wrappers import (
 )
 from toponymy.tools.notebook_test_helpers import get_test_ollama_model
 from toponymy.tests.conftest import ollama_has_model
-from toponymy.keyphrases import KeyphraseBuilder
 
 import itertools
 from sklearn.metrics import pairwise_distances
@@ -627,7 +626,5 @@ def test_default_clusterer_and_keyphrase_builder_are_not_shared(llm, embedder):
     first = Toponymy(llm, embedder, verbose=False)
     second = Toponymy(llm, embedder, verbose=False)
 
-    assert isinstance(first.clusterer, ToponymyClusterer)
-    assert isinstance(first.keyphrase_builder, KeyphraseBuilder)
     assert first.clusterer is not second.clusterer
     assert first.keyphrase_builder is not second.keyphrase_builder

@@ -381,8 +381,11 @@ class Toponymy:
         exemplar_method = exemplar_method or "central"
         runs = []
         for i, layer in enumerate(self.cluster_layers_):
-            # TODO: non-text layer 0 ignores exemplar_method because its exemplars also
-            # define the keyphrase corpus; give the corpus its own annotation.
+            # TODO: non-text layer 0 ignores exemplar_method because its exemplars are
+            # also the keyphrase texts, which need coverage. A separate layer 0
+            # selection for the keyphrase texts (e.g. "keyphrase_exemplars", wired into
+            # KeyphraseCorpusProducer with input_names) would let layer 0 follow
+            # exemplar_method.
             method = (
                 "facility_location" if i == 0 and non_text_objects else exemplar_method
             )
