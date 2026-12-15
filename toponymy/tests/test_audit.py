@@ -2,9 +2,15 @@
 Tests for the audit module functionality.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import numpy as np
 import pandas as pd
+from sklearn.exceptions import NotFittedError
+
+from toponymy.annotation import Annotation, NodeId, Store
+from toponymy.clustering import build_cluster_tree
 from toponymy.audit import (
     create_audit_df,
     create_comparison_df,
@@ -15,51 +21,46 @@ from toponymy.audit import (
     export_audit_excel,
 )
 
+N_DOCS = 100
+# How each layer's clusters join into the next layer's: 10, 7 and 4 clusters
+PARENTS = [
+    np.array([0, 0, 1, 2, 2, 3, 4, 5, 5, 6]),
+    np.array([0, 0, 1, 1, 2, 2, 3]),
+]
 
-class MockClusterLayer:
-    """Mock cluster layer for testing audit functionality."""
 
-    def __init__(self, n_clusters=5, layer_id=0):
-        self.layer_id = layer_id
-        n_docs = 100
+def make_audit_store(n_layers=3):
+    """A store holding what fit leaves for each node, over 100 documents."""
+    labels = [np.arange(N_DOCS) % 10]
+    for parents in PARENTS[: n_layers - 1]:
+        labels.append(parents[labels[-1]])
+    clusterer = SimpleNamespace(
+        cluster_tree_=build_cluster_tree(labels),
+        cluster_layers_=[SimpleNamespace(cluster_labels=layer) for layer in labels],
+    )
+    store = Store.from_clusterer(clusterer)
+    tree = store.tree
 
-        # Simulate cluster assignments
-        self.cluster_labels = np.random.RandomState(42).choice(n_clusters, n_docs)
-
-        # Simulate topic names
-        self.topic_names = [f"Topic {i}" for i in range(n_clusters)]
-
-        # Simulate keyphrases
-        self.keyphrases = [
-            [f"keyword_{i}_{j}" for j in range(5)] for i in range(n_clusters)
-        ]
-
-        # Simulate exemplars
-        self.exemplars = [
-            [f"Example doc {j} for cluster {i}" for j in range(3)]
-            for i in range(n_clusters)
-        ]
-        self.exemplar_indices = [[j for j in range(3)] for i in range(n_clusters)]
-
-        # Simulate prompts
-        self.prompts = [f"Prompt for cluster {i}" for i in range(n_clusters)]
-
-        # Simulate subtopics for higher layers
-        if layer_id > 0:
-            self.subtopics = [
-                [f"Subtopic {i}.{j}" for j in range(2)] for i in range(n_clusters)
-            ]
-        else:
-            self.subtopics = None
+    for name in ("topic_names", "keyphrases", "exemplars", "exemplar_original_indices"):
+        store.add(Annotation(name, tree))
+    store.add(Annotation("subtopics", tree))
+    for node in tree.nodes:
+        i = node.cluster
+        store.topic_names[node] = f"Topic {i}"
+        store.keyphrases[node] = [f"keyword_{i}_{j}" for j in range(5)]
+        store.exemplars[node] = [f"Example doc {j} for cluster {i}" for j in range(3)]
+        store.exemplar_original_indices[node] = [0, 1, 2]
+        # Subtopics are only made for the layers above the first
+        if node.layer > 0:
+            store.subtopics[node] = [f"Subtopic {i}.{j}" for j in range(2)]
+    return store
 
 
 class MockToponymyModel:
-    """Mock Toponymy model for testing."""
+    """Mock fitted Toponymy model, which is all the audit reads ``store_`` from."""
 
     def __init__(self, n_layers=3):
-        self.cluster_layers_ = [
-            MockClusterLayer(n_clusters=10 - i * 3, layer_id=i) for i in range(n_layers)
-        ]
+        self.store_ = make_audit_store(n_layers)
 
 
 class TestAuditFunctions:
@@ -137,7 +138,25 @@ class TestAuditFunctions:
         assert "topic_name" in details
         assert "keyphrases" in details
         assert "exemplars" in details
-        assert "prompt" in details
+        assert details["exemplar_indices"] == [0, 1, 2]
+        assert "subtopics" not in details  # the first layer has none
+        # Nothing records prompts in the store unless a run is given an annotation for them
+        assert "prompt" not in details
+
+    def test_prompts_are_shown_when_the_store_has_them(self):
+        """A prompts annotation, if something recorded one, reaches the audit."""
+        model = MockToponymyModel()
+        store = model.store_
+        store.add(Annotation("prompts", store.tree))
+        store.prompts[NodeId(0, 0)] = "Name this topic. " * 40
+
+        details = get_cluster_details(model, layer_index=0, cluster_id=0)
+        audit_df = create_audit_df(model, layer_index=0)
+
+        assert details["prompt"].startswith("Name this topic.")
+        assert audit_df.loc[0, "prompt_length"] == len("Name this topic. " * 40)
+        assert audit_df.loc[0, "prompt_preview"].endswith("...")
+        assert audit_df.loc[1, "prompt_length"] == 0
 
     def test_export_audit_excel(self, tmp_path):
         """Test exporting audit data to Excel."""
@@ -151,8 +170,8 @@ class TestAuditFunctions:
         """Test handling of empty clusters."""
         # Create a model with some empty clusters
         model = MockToponymyModel()
-        model.cluster_layers_[0].keyphrases[0] = []
-        model.cluster_layers_[0].exemplars[0] = []
+        model.store_.keyphrases[NodeId(0, 0)] = []
+        model.store_.exemplars[NodeId(0, 0)] = []
 
         audit_df = create_audit_df(model, layer_index=0)
 
@@ -273,8 +292,7 @@ class TestAuditFunctions:
         assert len(cluster_docs["texts"]) == 5
 
         # But total_count should reflect actual count
-        layer = self.mock_model.cluster_layers_[0]
-        actual_count = (layer.cluster_labels == 0).sum()
+        actual_count = len(self.mock_model.store_.cluster_object_indices[NodeId(0, 0)])
         assert cluster_docs["total_count"] == actual_count
 
     def test_document_traceability_without_texts(self):
@@ -290,3 +308,85 @@ class TestAuditFunctions:
         for indices in audit_df["document_indices"]:
             assert isinstance(indices, list)
             assert len(indices) > 0
+
+
+class TestAuditFromTheStore:
+    """What the audit reads from the store, rather than from cluster layers."""
+
+    def test_a_model_without_a_store_is_not_fitted(self):
+        with pytest.raises(NotFittedError, match="fit it"):
+            create_audit_df(SimpleNamespace(cluster_layers_=[]))
+
+    @pytest.mark.parametrize(
+        "audit",
+        [
+            create_audit_df,
+            create_comparison_df,
+            create_layer_summary_df,
+            create_keyphrase_analysis_df,
+            lambda model: get_cluster_details(model, 0, 0),
+            lambda model: get_cluster_documents(model, 0, 0, []),
+        ],
+    )
+    def test_a_model_without_a_store_is_still_caught_as_an_attribute_error(self, audit):
+        # A model without cluster_layers_ used to raise AttributeError
+        with pytest.raises(AttributeError):
+            audit(SimpleNamespace())
+
+    def test_nodes_without_computed_values_give_empty_fields(self):
+        model = MockToponymyModel()
+        store = model.store_
+        store.topic_names.fail(NodeId(0, 0))
+        store.keyphrases.reset(NodeId(0, 1))
+
+        audit_df = create_audit_df(model, layer_index=0)
+        keyphrase_df = create_keyphrase_analysis_df(model, layer_index=0)
+
+        assert audit_df.loc[0, "llm_topic_name"] == ""
+        assert audit_df.loc[1, "num_keyphrases"] == 0
+        assert 1 not in set(keyphrase_df["cluster_id"])
+        assert len(keyphrase_df) == 9 * 5
+
+    def test_a_negative_layer_index_counts_from_the_top_layer(self):
+        model = MockToponymyModel()
+
+        top = create_audit_df(model, layer_index=-1)
+        last = create_audit_df(model, layer_index=2)
+
+        assert len(top) == 4
+        assert top["llm_topic_name"].tolist() == last["llm_topic_name"].tolist()
+        assert get_cluster_details(model, -1, 0)["topic_name"] == "Topic 0"
+
+    def test_a_cluster_that_is_not_in_the_tree_is_reported_as_empty(self):
+        model = MockToponymyModel()
+
+        details = get_cluster_details(model, layer_index=0, cluster_id=99)
+        documents = get_cluster_documents(
+            model, layer_index=0, cluster_id=99, original_texts=["x"] * N_DOCS
+        )
+
+        assert details["num_documents"] == 0
+        assert details["topic_name"] == "N/A"
+        assert documents == {"indices": [], "texts": [], "total_count": 0}
+
+    def test_document_counts_come_from_the_nodes(self):
+        model = MockToponymyModel()
+        store = model.store_
+
+        audit_df = create_audit_df(model, layer_index=1)
+
+        expected = [len(store.cluster_object_indices[n]) for n in store.tree.layer(1)]
+        assert audit_df["num_documents"].tolist() == expected
+        assert sum(expected) == N_DOCS
+
+    def test_the_layer_summary_notes_which_layers_have_subtopics(self):
+        summary_df = create_layer_summary_df(MockToponymyModel())
+
+        assert summary_df["has_subtopics"].tolist() == [False, True, True]
+        assert summary_df["avg_cluster_size"].tolist() == [10.0, 100 / 7, 25.0]
+
+    def test_a_model_with_one_layer_audits_all_layers(self):
+        audit_df = create_audit_df(MockToponymyModel(n_layers=1))
+
+        assert len(audit_df) == 10
+        assert audit_df["layer"].unique().tolist() == [0]
