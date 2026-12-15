@@ -12,6 +12,7 @@ from toponymy.llm_wrappers import (
     AsyncOllamaNamer,
     LLMWrapper,
 )
+from toponymy.keyphrases import KeyphraseBuilder, KeyphraseCorpusProducer
 from toponymy.tools.notebook_test_helpers import get_test_ollama_model
 from toponymy.tests.conftest import ollama_has_model
 
@@ -27,6 +28,14 @@ import pytest
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+@pytest.fixture(autouse=True)
+def single_process_keyphrases(monkeypatch):
+    monkeypatch.setattr(
+        "toponymy.toponymy.KeyphraseCorpusProducer",
+        partial(KeyphraseCorpusProducer, n_jobs=1, verbose=True),
+    )
 
 
 def test_toponymy_clusterer_keyword_args_override_defaults():
@@ -47,7 +56,7 @@ def test_toponymy_clusterer_keyword_args_override_defaults():
     assert clusterer.fit_predict.call_args.kwargs["show_progress_bar"] is False
 
 
-def test_toponymy(
+def test_legacy_toponymy(
     llm,
     embedder,
     clusterer,
@@ -62,6 +71,44 @@ def test_toponymy(
         embedder,
         clusterer,
         keyphrase_builder=KeyphraseBuilder(n_jobs=1),
+        object_description="sentences",
+        corpus_description="collection of sentences",
+        lowest_detail_level=0.8,
+        highest_detail_level=1.0,
+        verbose=True,
+    )
+    model.fit(all_sentences, object_vectors, clusterable_vectors)
+    embedded_topic_names = embedder.encode(model.topic_names_[1])
+    logger.info(f"Topic names: {model.topic_names_[1]}")
+    distance_matrix = pairwise_distances(
+        embedded_topic_names,
+        embedder.encode([topic["topic"] for topic in subtopic_objects]),
+        metric="cosine",
+    )
+    row_matching, col_matching = linear_sum_assignment(distance_matrix)
+    assert distance_matrix[row_matching, col_matching].mean() < 0.6
+    assert np.all(
+        pd.Series(model.cluster_layers_[1].cluster_labels)
+        .map(dict(np.vstack([np.arange(5), col_matching]).T))
+        .values
+        == cluster_label_vector
+    )
+
+
+def test_toponymy(
+    llm,
+    embedder,
+    clusterer,
+    all_sentences,
+    object_vectors,
+    clusterable_vectors,
+    cluster_label_vector,
+    subtopic_objects,
+):
+    model = Toponymy(
+        llm,
+        embedder,
+        clusterer,
         object_description="sentences",
         corpus_description="collection of sentences",
         lowest_detail_level=0.8,
@@ -109,7 +156,6 @@ def test_toponymy_resyncs_runtime_layer_config_for_prefit_clusterer(
         llm,
         embedder,
         clusterer,
-        keyphrase_builder=KeyphraseBuilder(n_jobs=1),
         object_description="sentences",
         corpus_description="collection of sentences",
         lowest_detail_level=0.8,
@@ -154,7 +200,6 @@ def test_toponymy_alternative_options(
         async_llm,
         embedder,
         clusterer,
-        keyphrase_builder=KeyphraseBuilder(n_jobs=1, verbose=True, embedder=embedder),
         object_description="sentences",
         corpus_description="collection of sentences",
         lowest_detail_level=0.8,
@@ -205,7 +250,6 @@ def test_toponymy_alternative_options_2(
         async_llm,
         embedder,
         clusterer,
-        keyphrase_builder=KeyphraseBuilder(n_jobs=1, verbose=True, embedder=embedder),
         object_description="sentences",
         corpus_description="collection of sentences",
         lowest_detail_level=0.8,
@@ -283,7 +327,6 @@ def test_toponymy_with_ollama(
             ollama_llm,
             embedder,
             clusterer,
-            keyphrase_builder=KeyphraseBuilder(n_jobs=1),
             object_description="sentences",
             corpus_description="collection of sentences",
             lowest_detail_level=0.8,
@@ -371,9 +414,6 @@ def test_toponymy_async_ollama(
             async_ollama_llm,
             embedder,
             clusterer,
-            keyphrase_builder=KeyphraseBuilder(
-                n_jobs=1, verbose=True, embedder=embedder
-            ),
             object_description="sentences",
             corpus_description="collection of sentences",
             lowest_detail_level=0.8,
@@ -463,7 +503,6 @@ def test_toponymy_with_mock_namer(
         namer,
         embedder,
         clusterer,
-        keyphrase_builder=KeyphraseBuilder(n_jobs=1),
         object_description="sentences",
         corpus_description="collection of sentences",
         lowest_detail_level=0.8,
@@ -622,9 +661,8 @@ def test_toponymy_default_template_keeps_prefit_layer_template(
     assert _fit_until_layer_setup(model, monkeypatch) is layer_template
 
 
-def test_default_clusterer_and_keyphrase_builder_are_not_shared(llm, embedder):
+def test_default_clusterer_is_not_shared(llm, embedder):
     first = Toponymy(llm, embedder, verbose=False)
     second = Toponymy(llm, embedder, verbose=False)
 
     assert first.clusterer is not second.clusterer
-    assert first.keyphrase_builder is not second.keyphrase_builder

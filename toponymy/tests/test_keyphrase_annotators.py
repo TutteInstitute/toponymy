@@ -186,6 +186,38 @@ class TestKeyphraseCorpusProducer:
 
         assert produced["keyphrase_list"] == corpus["keyphrase_list"]
 
+    def test_object_to_text_applies_to_the_exemplar_texts(self, all_sentences):
+        received = []
+
+        def to_text(text):
+            received.append(text)
+            return text.upper()
+
+        objects = [object() for _ in all_sentences]  # not text
+        half = len(all_sentences) // 2
+        exemplars = {"a": all_sentences[:half:2], "b": all_sentences[half::2]}
+        indices = {
+            "a": list(range(0, half, 2)),
+            "b": list(range(half, len(all_sentences), 2)),
+        }
+
+        produced = KeyphraseCorpusProducer(
+            objects_are_text=False, object_to_text=to_text, n_jobs=1
+        ).produce(
+            objects=objects, exemplars=exemplars, exemplar_original_indices=indices
+        )
+
+        # The function got the exemplar texts at their positions, and "" elsewhere,
+        # never the objects
+        texts = _texts_from_exemplars(len(objects), exemplars, indices)
+        assert received == texts
+
+        # And the vocabulary is built from what it returned
+        reference = KeyphraseCorpusProducer(n_jobs=1).produce(
+            objects=[text.upper() for text in texts]
+        )
+        assert produced["keyphrase_list"] == reference["keyphrase_list"]
+
 
 class TestKeyphraseVectorProducer:
     def test_embeds_every_keyphrase_in_order(self, corpus, embedder):

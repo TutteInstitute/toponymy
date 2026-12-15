@@ -10,7 +10,6 @@ from toponymy.utility_functions import diversify_max_alpha as diversify
 from toponymy.embedding_wrappers import TextEmbedderProtocol
 from vectorizers.transformers import InformationWeightTransformer
 from sklearn.metrics import pairwise_distances
-from sklearn.exceptions import NotFittedError
 from apricot import SaturatedCoverageSelection, GraphCutSelection
 from toponymy.exemplar_texts import FacilityLocationSelection
 from toponymy._utils import handle_verbose_params
@@ -375,6 +374,8 @@ def build_object_x_keyphrase_matrix(
 
 class KeyphraseBuilder:
     """
+    Deprecated: use KeyphraseCorpusProducer and KeyphraseVectorProducer
+
     A class for building keyphrase count matrices from a list of objects. This can be useful
     as keyphrases can be a more specific way of helping prompt an LLM for a topic name. To
     make use of keyphrases you need to be able to convert objects to text. For basic
@@ -456,7 +457,7 @@ class KeyphraseBuilder:
             "KeyphraseBuilder is deprecated and will be removed in a future release. "
             "Use KeyphraseCorpusProducer for the keyphrase matrix and list, and "
             "KeyphraseVectorProducer for the keyphrase vectors.",
-            FutureWarning,
+            DeprecationWarning,
             stacklevel=2,
         )
 
@@ -591,19 +592,15 @@ class KeyphraseCorpusProducer:
     verbose : bool, optional
         Whether to show progress bars and verbose output. If True, shows all output. If False, suppresses all output.
 
-    Attributes
+    Outputs
     ----------
 
-    object_x_keyphrase_matrix_ : scipy.sparse.spmatrix
+    object_x_keyphrase_matrix : scipy.sparse.spmatrix
         A sparse count matrix of keyphrases in the objects.
 
-    keyphrase_list_ : List[str]
+    keyphrase_list : List[str]
         A list of keyphrases in the same order as columns in object_x_keyphrase_matrix.
 
-    Outputs
-    -------
-    Its ``object_x_keyphrase_matrix_`` must have one row for
-        each object of the corpus, in the order the clusterer was fitted on.
     """
 
     @property
@@ -630,7 +627,7 @@ class KeyphraseCorpusProducer:
 
     def __init__(
         self,
-        objects_are_text=True,
+        objects_are_text: bool = True,
         object_to_text: Optional[Callable[[Any], str]] = None,
         ngram_range: Tuple[int, int] = (1, 4),
         tokenizer: Optional[TokenizerLike] = None,
@@ -664,7 +661,7 @@ class KeyphraseCorpusProducer:
         if self.object_to_text is not None:
             # Kept the name here to replicate KeyphraseBuilder behaviour. Since it runs on
             # text as well, `object_to_text` seems like a misnomer
-            texts = [self.object_to_text(obj) for obj in objects]
+            texts = [self.object_to_text(text) for text in texts]
         if self.verbose:
             print("Building keyphrase matrix ... ")
 
@@ -961,7 +958,10 @@ class InformationWeightedKeyphraseAnnotator:
     Attributes
     ----------
     inputs : tuple of str
-        ``cluster_object_indices``.
+        ``cluster_object_indices``, read for each layer, and the keyphrase corpus,
+        read once per run: ``object_x_keyphrase_matrix``, ``keyphrase_list`` and
+        ``keyphrase_vectors``, as written by ``KeyphraseCorpusProducer`` and
+        ``KeyphraseVectorProducer``.
     outputs : tuple of str
         ``keyphrases``.
 
@@ -1212,7 +1212,7 @@ class CentralKeyphraseAnnotator:
     inputs : tuple of str
         ``cluster_object_indices``, read for each layer, and the keyphrase corpus,
         read once per run: ``object_x_keyphrase_matrix``, ``keyphrase_list`` and
-        ``keyphrase_vectors``, as written by ``KeyphraseBuilder`` and
+        ``keyphrase_vectors``, as written by ``KeyphraseCorpusProducer`` and
         ``KeyphraseVectorProducer``.
     outputs : tuple of str
         ``keyphrases``.
@@ -1486,7 +1486,7 @@ class BM25KeyphraseAnnotator:
     inputs : tuple of str
         ``cluster_object_indices``, read for each layer, and the keyphrase corpus,
         read once per run: ``object_x_keyphrase_matrix``, ``keyphrase_list`` and
-        ``keyphrase_vectors``, as written by ``KeyphraseBuilder`` and
+        ``keyphrase_vectors``, as written by ``KeyphraseCorpusProducer`` and
         ``KeyphraseVectorProducer``.
     outputs : tuple of str
         ``keyphrases``.
@@ -1751,7 +1751,10 @@ class SubmodularKeyphraseAnnotator:
     Attributes
     ----------
     inputs : tuple of str
-        ``cluster_object_indices``.
+        ``cluster_object_indices``, read for each layer, and the keyphrase corpus,
+        read once per run: ``object_x_keyphrase_matrix``, ``keyphrase_list`` and
+        ``keyphrase_vectors``, as written by ``KeyphraseCorpusProducer`` and
+        ``KeyphraseVectorProducer``.
     outputs : tuple of str
         ``keyphrases``.
 

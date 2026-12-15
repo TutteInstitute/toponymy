@@ -1,12 +1,11 @@
 import copy
 import warnings
 from types import SimpleNamespace
-from typing import List, Any, Optional, Type, Dict, Tuple
+from typing import List, Any, Optional, Type, Dict
 
 import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.utils.validation import check_is_fitted
-from tqdm.auto import tqdm
 
 
 from toponymy.annotation import (
@@ -212,8 +211,8 @@ class Toponymy:
         The clusterer to use for clustering the objects. This should be a clusterer that inherits from the Clusterer base class.
     layer_class: Type[Any]
         The class to used for creating layers from our objects.
-    keyphrase_builder: KeyphraseBuilder
-        The keyphrase builder to use for building keyphrases from the objects.
+    keyphrase_builder: KeyphraseBuilder or None
+        The legacy keyphrase builder given to the constructor, or None. Deprecated.
     object_description: str
         A description of the objects being topic modeled.
     corpus_description: str
@@ -362,14 +361,6 @@ class Toponymy:
 
     def _source_runs(self, embedding_vectors):
         """The (source, nodes) pairs for the given sources, with None for all nodes."""
-        if not all(has_stock_exemplars(layer) for layer in self.cluster_layers_):
-            raise ValueError(
-                "sources cannot be used with layer classes that override make_exemplar_texts"
-            )
-        if not all(has_stock_keyphrases(layer) for layer in self.cluster_layers_):
-            raise ValueError(
-                "sources cannot be used with layer classes that override make_keyphrases"
-            )
         null_topic = np.mean(embedding_vectors, axis=0)
         return [(_with_null_topic(a, null_topic), None) for a in self.sources]
 
@@ -449,7 +440,7 @@ class Toponymy:
         copy_subtopics_to_layers(self.store_, layers)
 
     def _build_legacy_keyphrase_corpus(self, objects, non_text_objects):
-        """Deprecated: a builder that can't produce fits the corpus itself. The
+        """Deprecated: the legacy keyphrase builder fits the corpus itself. The
         result is added to the store, so annotators read it as a produced one."""
         texts = objects
         if non_text_objects:
@@ -540,7 +531,7 @@ class Toponymy:
             for density based clustering to be efficient (2-25).
         exemplar_method: str, Optional
             The method to use for generating exemplars. Default is "central". Other options are "facility_location", "saturated_coverage", and "random".
-            Cannot be combined with the sources.
+            Cannot be combined with sources.
         keyphrase_method: str, Optional
             The method to use for generating keyphrases. Default is "information_weighted". Other options are "saturated_coverage", "facility_location", "graph_cut", "central" and "bm25".
             Cannot be combined with sources.
@@ -624,8 +615,9 @@ class Toponymy:
 
         if self.sources is not None and legacy:
             raise ValueError(
-                "sources cannot be combined with legacy layer or keyphrase builder overrides. "
-                "Implement the customization as a source instead."
+                "sources cannot be combined with legacy overrides: "
+                + "; ".join(legacy)
+                + ". Implement the customization as a source instead."
             )
 
         if self.sources is not None:  # path 1

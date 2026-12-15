@@ -956,7 +956,7 @@ class TestFitLegacyPath:
             verbose=False,
         )
 
-        with pytest.raises(ValueError, match="keyphrase builder overrides"):
+        with pytest.raises(ValueError, match="keyphrase_builder=KeyphraseBuilder"):
             model.fit(all_sentences, object_vectors, clusterable_vectors)
 
 
