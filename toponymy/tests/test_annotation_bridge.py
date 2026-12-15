@@ -1,13 +1,14 @@
 from types import SimpleNamespace
 
+import copy
 import numpy as np
 import pytest
-import scipy.sparse
+import functools
+import warnings
 
 from toponymy._annotation_bridge import (
     copy_layers_to_store,
     copy_keyphrase_corpus_to_model,
-    has_producer_builder,
 )
 from toponymy.annotation import Annotation, Store, AnnotationTree, CorpusEntry, Executor
 from toponymy.cluster_layer import ClusterLayerSummaryText, ClusterLayerText
@@ -20,6 +21,7 @@ from toponymy.keyphrases import (
     KeyphraseBuilder,
     SubmodularKeyphraseAnnotator,
     KeyphraseVectorProducer,
+    KeyphraseCorpusProducer,
 )
 from toponymy.tests.helpers.dummy_wrappers import CountingNamer, SummaryCountingNamer
 from toponymy.toponymy import (
@@ -28,6 +30,14 @@ from toponymy.toponymy import (
     _with_null_topic,
     _run_sources,
 )
+
+
+@pytest.fixture(autouse=True)
+def single_process_keyphrases(monkeypatch):
+    monkeypatch.setattr(
+        "toponymy.toponymy.KeyphraseCorpusProducer",
+        functools.partial(KeyphraseCorpusProducer, n_jobs=1),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -45,7 +55,6 @@ def make_model(llm, embedder, fitted_clusterer):
             llm,
             embedder,
             fitted_clusterer,
-            keyphrase_builder=KeyphraseBuilder(n_jobs=1),
             verbose=False,
             **kwargs,
         )
@@ -60,7 +69,6 @@ def make_counting_model(embedder, fitted_clusterer):
             namer,
             embedder,
             clusterer,
-            keyphrase_builder=KeyphraseBuilder(n_jobs=1),
             verbose=False,
             **kwargs,
         )
@@ -202,7 +210,7 @@ def test_fit_makes_keyphrases_with_the_given_method(
     assert model.keyphrase_list_ is store.keyphrase_list.value
     assert model.object_x_keyphrase_matrix_ is store.object_x_keyphrase_matrix.value
     assert model.keyphrase_vectors_ is store.keyphrase_vectors.value
-    assert not hasattr(model.keyphrase_builder, "keyphrase_list_")
+    assert model.keyphrase_builder is None
 
     for layer_id, layer in enumerate(model.cluster_layers_):
         fitted = layer.keyphrases
@@ -497,7 +505,7 @@ def test_fit_runs_the_given_annotators(
     model = make_model(
         sources=[
             exemplar_annotator,
-            KeyphraseBuilder(n_jobs=1),
+            KeyphraseCorpusProducer(n_jobs=1),
             KeyphraseVectorProducer(embedder),
             CentralKeyphraseAnnotator(n_keyphrases=3),
         ]
@@ -518,7 +526,7 @@ def test_fit_runs_the_given_annotators(
     # The listed producers made the keyphrase corpus from the store's objects,
     # and fit made none of its own
     store = model.store_
-    expected_corpus = KeyphraseBuilder(n_jobs=1).produce(objects=all_sentences)
+    expected_corpus = KeyphraseCorpusProducer(n_jobs=1).produce(objects=all_sentences)
     assert store.keyphrase_list.value == expected_corpus["keyphrase_list"]
     assert len(store.keyphrase_vectors.value) == len(store.keyphrase_list.value)
     assert "aligned_texts" not in store
@@ -604,7 +612,7 @@ def test_fit_runs_sources_without_an_exemplar_annotator(
 ):
     model = make_model(
         sources=[
-            KeyphraseBuilder(n_jobs=1),
+            KeyphraseCorpusProducer(n_jobs=1),
             KeyphraseVectorProducer(embedder),
             CentralKeyphraseAnnotator(n_keyphrases=3),
         ]
@@ -643,17 +651,60 @@ def test_fit_non_text_layer_0_exemplars_ignore_exemplar_method(
     )
 
     layer = model.cluster_layers_[0]
-    expected = layer.make_exemplar_texts(
-        all_sentences, object_vectors, method="facility_location"
+    legacy_texts = [""] * len(all_sentences)
+    for cluster_idx, cluster_exemplars in enumerate(layer.exemplars):
+        for index, text in zip(layer.exemplar_indices[cluster_idx], cluster_exemplars):
+            legacy_texts[index] = text
+    with pytest.warns(FutureWarning):
+        legacy_builder = KeyphraseBuilder(n_jobs=1)
+    matrix, keyphrases, _ = legacy_builder.fit_transform(legacy_texts)
+    assert model.store_.keyphrase_list.value == keyphrases
+    assert (model.store_.object_x_keyphrase_matrix.value != matrix).nnz == 0
+
+
+def test_fit_non_text_keyphrase_corpus_comes_from_the_layer_0_exemplars(
+    llm, embedder, clusterer, all_sentences, object_vectors, clusterable_vectors
+):
+    clusterer = copy.deepcopy(clusterer)
+    clusterer.fit(
+        clusterable_vectors,
+        object_vectors,
+        object_to_text_function=lambda x: x,
+        show_progress_bar=False,
+        verbose=False,
     )
-    assert (layer.exemplars, layer.exemplar_indices) == expected
+    model = Toponymy(llm, embedder, clusterer, verbose=False)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model.fit(all_sentences, object_vectors, clusterable_vectors)
+
+    # The default path: no keyphrase builder, and nothing deprecated was used
+    assert model.keyphrase_builder is None
+    assert not any(
+        "Legacy overrides" in str(w.message) or "KeyphraseBuilder" in str(w.message)
+        for w in caught
+    )
+
+    # The reference: the layer 0 exemplar texts at their objects' positions, ""
+    # elsewhere, built into a corpus as text
+    layer = model.cluster_layers_[0]
+    texts = [""] * len(all_sentences)
+    for cluster_exemplars, indices in zip(layer.exemplars, layer.exemplar_indices):
+        for index, text in zip(indices, cluster_exemplars):
+            texts[index] = text
+    reference = KeyphraseCorpusProducer(n_jobs=1).produce(objects=texts)
+
     store = model.store_
-    expected = [""] * len(all_sentences)
-    for node in store.tree.layer(0):
-        indices = store.exemplar_original_indices[node]
-        for index, text in zip(indices, store.exemplars[node]):
-            expected[index] = text
-    assert store.aligned_texts.value == expected
+    matrix = store.object_x_keyphrase_matrix.value
+    assert store.keyphrase_list.value == reference["keyphrase_list"]
+    assert (matrix != reference["object_x_keyphrase_matrix"]).nnz == 0
+    assert len(store.keyphrase_vectors.value) == len(store.keyphrase_list.value)
+
+    # Objects that aren't layer 0 exemplars contribute nothing
+    non_exemplars = [i for i, text in enumerate(texts) if text == ""]
+    assert non_exemplars
+    assert matrix[non_exemplars].sum() == 0
 
 
 class _RecordingProducer:
@@ -722,7 +773,7 @@ class TestFitWithSources:
         self, make_model, embedder, all_sentences, object_vectors, clusterable_vectors
     ):
         exemplars = DiverseExemplarAnnotator(n_exemplars=3)
-        builder = KeyphraseBuilder(n_jobs=1)
+        builder = KeyphraseCorpusProducer(n_jobs=1)
         model = make_model(
             sources=[
                 exemplars,
@@ -747,10 +798,11 @@ class TestFitWithSources:
 
         # The listed producers made the corpus from the store's objects; fit made none
         store = model.store_
-        expected_corpus = KeyphraseBuilder(n_jobs=1).produce(objects=all_sentences)
+        expected_corpus = KeyphraseCorpusProducer(n_jobs=1).produce(
+            objects=all_sentences
+        )
         assert store.keyphrase_list.value == expected_corpus["keyphrase_list"]
         assert "aligned_texts" not in store
-        assert not hasattr(builder, "keyphrase_list_")
         assert model.keyphrase_list_ is store.keyphrase_list.value
 
         # The keyphrases came from the listed annotator, and were copied to the layers
@@ -766,7 +818,7 @@ class TestFitWithSources:
         model = make_model(
             sources=[
                 CentralKeyphraseAnnotator(),
-                KeyphraseBuilder(n_jobs=1),
+                KeyphraseCorpusProducer(n_jobs=1),
                 KeyphraseVectorProducer(embedder),
             ]
         )
@@ -812,17 +864,6 @@ class TestFitWithSources:
             layer.__class__ = ClusterLayerText
 
 
-class _LegacyBuilder:
-    """Test-only builder with the old API only: fit_transform, and no vectors."""
-
-    def __init__(self):
-        self._builder = KeyphraseBuilder(n_jobs=1)
-
-    def fit_transform(self, objects):
-        corpus = self._builder.produce(objects=objects)
-        return corpus["object_x_keyphrase_matrix"], corpus["keyphrase_list"], None
-
-
 class TestFitLegacyPath:
     def test_a_legacy_builder_takes_the_legacy_path(
         self,
@@ -837,10 +878,10 @@ class TestFitLegacyPath:
             llm,
             embedder,
             fitted_clusterer,
-            keyphrase_builder=_LegacyBuilder(),
+            keyphrase_builder=KeyphraseBuilder(n_jobs=1),
             verbose=False,
         )
-        with pytest.warns(DeprecationWarning, match="_LegacyBuilder"):
+        with pytest.warns(DeprecationWarning, match="KeyphraseBuilder"):
             model.fit(all_sentences, object_vectors, clusterable_vectors)
 
         store = model.store_
@@ -869,16 +910,42 @@ class TestFitLegacyPath:
             llm,
             embedder,
             fitted_clusterer,
-            keyphrase_builder=_LegacyBuilder(),
+            keyphrase_builder=KeyphraseBuilder(n_jobs=1),
             verbose=False,
         )
         layer = fitted_clusterer.cluster_layers_[-1]
         layer.__class__ = CustomLayer
         try:
             model.cluster_layers_ = fitted_clusterer.cluster_layers_
-            assert model._legacy_overrides() == ["CustomLayer", "_LegacyBuilder"]
+            overrides = model._legacy_overrides()
+            assert len(overrides) == 2
+            assert any("CustomLayer" in entry for entry in overrides)
+            assert any("KeyphraseBuilder" in entry for entry in overrides)
         finally:
             layer.__class__ = ClusterLayerText
+
+    def test_rejects_a_keyphrase_builder_with_sources(
+        self,
+        llm,
+        embedder,
+        fitted_clusterer,
+        all_sentences,
+        object_vectors,
+        clusterable_vectors,
+    ):
+        with pytest.warns(FutureWarning, match="KeyphraseCorpusProducer"):
+            builder = KeyphraseBuilder(n_jobs=1)
+        model = Toponymy(
+            llm,
+            embedder,
+            fitted_clusterer,
+            keyphrase_builder=builder,
+            sources=[DiverseExemplarAnnotator()],
+            verbose=False,
+        )
+
+        with pytest.raises(ValueError, match="keyphrase builder overrides"):
+            model.fit(all_sentences, object_vectors, clusterable_vectors)
 
 
 class TestRunSources:
@@ -927,67 +994,3 @@ class TestRunSources:
         )
 
         assert store.copied.value == ["a", "b"]
-
-
-class _OverridesProduce(KeyphraseBuilder):
-    def produce(self, *, objects):
-        return super().produce(objects=objects)
-
-
-class _OverridesFit(KeyphraseBuilder):
-    def fit(self, objects):
-        return super().fit(objects)
-
-
-class _OverridesFitTransform(KeyphraseBuilder):
-    def fit_transform(self, objects):
-        return super().fit_transform(objects)
-
-
-class _OverridesFitAndProduce(_OverridesFit):
-    def produce(self, *, objects):
-        return super().produce(objects=objects)
-
-
-class _DuckProducer:
-    inputs = ("objects",)
-    outputs = ("object_x_keyphrase_matrix", "keyphrase_list")
-
-    def produce(self, *, objects):
-        return {}
-
-
-class TestHasProducerBuilder:
-    @pytest.mark.parametrize(
-        "builder, expected",
-        [
-            (KeyphraseBuilder(), True),
-            (_OverridesProduce(), True),
-            (_OverridesFitAndProduce(), True),
-            (_DuckProducer(), True),
-            (_OverridesFit(), False),
-            (_OverridesFitTransform(), False),
-            (_LegacyBuilder(), False),
-            (object(), False),
-        ],
-    )
-    def test_whether_a_builder_can_run_as_a_producer(self, builder, expected):
-        assert has_producer_builder(builder) is expected
-
-
-class TestCopyKeyphraseCorpusToModel:
-    def test_sets_the_attributes_from_the_store(self):
-        store = Store(AnnotationTree({(1, 0): [(0, 0), (0, 1)]}))
-        values = {
-            "object_x_keyphrase_matrix": object(),
-            "keyphrase_list": ["a", "b"],
-            "keyphrase_vectors": np.zeros((2, 3)),
-        }
-        for name, value in values.items():
-            store.add(CorpusEntry(name, value))
-        model = SimpleNamespace()
-
-        copy_keyphrase_corpus_to_model(store, model)
-
-        for name, value in values.items():
-            assert getattr(model, f"{name}_") is value

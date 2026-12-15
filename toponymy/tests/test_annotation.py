@@ -14,6 +14,7 @@ from sklearn.exceptions import NotFittedError
 from toponymy.annotation import (
     _members_by_cluster,
     Annotation,
+    AnnotationInput,
     AnnotationTree,
     BaseAnnotation,
     CorpusEntry,
@@ -2896,3 +2897,120 @@ class TestReadingThisRunsOutputs:
         with pytest.raises(ValueError, match="can't read the run's outputs"):
             Executor(topic_store).run(counter(Below(source="count")))
         assert Executor(topic_store).run(counter(OptedIn(source="count"))) == {}
+
+
+class TestAnnotationInput:
+    class Reads:
+        """Producer that writes the topics it read."""
+
+        inputs = ("topic",)
+        outputs = ("seen",)
+
+        def __init__(self, spec):
+            self.input_specs = {"topic": spec}
+
+        def produce(self, topic):
+            return {"seen": topic}
+
+    class OptionallyReads:
+        inputs = ()
+        optional_inputs = ("topic",)
+        outputs = ("seen",)
+        input_specs = {"topic": AnnotationInput(layers=(0,))}
+
+        def produce(self, topic=None):
+            return {"seen": topic}
+
+    def test_is_a_run_input_reading_annotations(self):
+        assert isinstance(AnnotationInput(), RunInput)
+        assert not isinstance(AnnotationInput(), UnitInput)
+        assert AnnotationInput.entry_kind == "annotation"
+
+    def test_layers_are_kept_as_a_tuple(self):
+        assert AnnotationInput(layers=[0, 1]).layers == (0, 1)
+
+    def test_reads_the_given_layers(self, topic_store):
+        layer = topic_store.tree.layer(0)
+
+        assert Executor(topic_store).run(self.Reads(AnnotationInput(layers=(0,)))) == {}
+
+        assert topic_store.seen.value == topic_store.topic.computed(layer)
+        assert topic_store.seen.value[NodeId(0, 3)] == "T0-3"
+
+    def test_reads_the_whole_tree_by_default(self, topic_store):
+        Executor(topic_store).run(self.Reads(AnnotationInput()))
+
+        assert topic_store.seen.value == topic_store.topic.computed()
+        assert len(topic_store.seen.value) == 12
+
+    def test_reads_whole_layers_whatever_nodes_are_selected(self, topic_store):
+        seen = {}
+
+        class Annotator:
+            inputs = ("topic",)
+            outputs = ("x",)
+            input_specs = AnnotationInput(layers=(0,))
+
+            def annotate(self, unit, topic):
+                seen[unit] = topic
+                return {"x": 1}
+
+        assert Executor(topic_store).run(Annotator(), nodes=[NodeId(1, 0)]) == {}
+
+        assert list(seen) == [NodeId(1, 0)]
+        assert seen[NodeId(1, 0)] == topic_store.topic.computed(
+            topic_store.tree.layer(0)
+        )
+
+    def test_is_not_available_unless_every_node_read_is_computed(self, topic_store):
+        del topic_store["topic"][NodeId(0, 3)]
+
+        with pytest.raises(InputNotAvailable) as raised:
+            Executor(topic_store).run(self.Reads(AnnotationInput(layers=(0,))))
+
+        assert raised.value.input == "topic"
+        assert "seen" not in topic_store
+
+    def test_only_the_layers_read_need_to_be_computed(self, topic_store):
+        del topic_store["topic"][NodeId(1, 0)]
+
+        assert Executor(topic_store).run(self.Reads(AnnotationInput(layers=(0,)))) == {}
+
+    def test_unavailable_optional_input_is_omitted(self, topic_store):
+        del topic_store["topic"][NodeId(0, 3)]
+
+        assert Executor(topic_store).run(self.OptionallyReads()) == {}
+        assert topic_store.seen.value is None
+
+    def test_a_missing_annotation_is_a_missing_input(self, topic_store):
+        with pytest.raises(KeyError, match="nowhere"):
+            Executor(topic_store).run(
+                self.Reads(AnnotationInput(layers=(0,))),
+                input_names={"topic": "nowhere"},
+            )
+
+    def test_rejects_a_layer_missing_from_the_tree(self, topic_store):
+        with pytest.raises(ValueError, match=r"layers \[5\]"):
+            Executor(topic_store).run(self.Reads(AnnotationInput(layers=(5,))))
+        assert "seen" not in topic_store
+
+    def test_rejects_reading_a_corpus_entry(self, topic_store):
+        topic_store.add(CorpusEntry("vocab", ["a", "b"]))
+
+        with pytest.raises(TypeError, match="a corpus entry, but its input spec"):
+            Executor(topic_store).run(
+                self.Reads(AnnotationInput()), input_names={"topic": "vocab"}
+            )
+
+    def test_cannot_read_what_its_run_writes(self, topic_store):
+        class RewritesTopic:
+            inputs = ("topic",)
+            outputs = ("topic",)
+            input_specs = AnnotationInput()
+
+            def annotate(self, unit, topic):
+                return {"topic": topic[unit]}
+
+        with pytest.raises(ValueError, match="which this run also writes"):
+            Executor(topic_store).run(RewritesTopic())
+        assert topic_store.topic[NodeId(0, 0)] == "T0-0"

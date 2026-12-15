@@ -1038,6 +1038,7 @@ class Store(Mapping[str, Any]):
           node's vectors;
         - ``cluster_objects``, if ``objects`` is given;
         - ``cluster_object_vectors``, if ``object_vectors`` is given.
+        - ``objects``, a corpus entry holding the objects, if ``objects`` is given;
 
         ``cluster_objects`` and ``cluster_object_vectors`` are indexed
         annotations backed by shared collections. Their per-node values are
@@ -1718,6 +1719,49 @@ class CorpusInput(RunInput):
         if entry.state is not EntryState.COMPUTED:
             raise NotAvailable(f"{entry.name!r} is {entry.state.value}")
         return entry.value
+
+
+class AnnotationInput(RunInput):
+    """Read an annotation's values, once per run: for every node of the given
+    layers, or of the whole tree if ``layers`` is None.
+
+    The value is a mapping of node to value. Unlike ``LayerInput``, which makes
+    each layer a unit (one call per layer, over the selected nodes), this reads
+    whole layers whatever nodes are selected, so producers can depend on
+    annotations.
+
+    Not available unless every node read is computed. A layer missing from the
+    tree raises ``ValueError``.
+
+    Parameters
+    ----------
+    layers : iterable of int, optional
+        The layers to read. If None (the default), every node of the tree.
+    source : str, optional
+        The store name to read, if not the input's own name.
+    """
+
+    def __init__(self, layers=None, source=None):
+        self.layers = None if layers is None else tuple(layers)
+        self.source = source
+
+    def read(self, entry):
+        tree = entry.tree
+        if self.layers is None:
+            nodes = list(tree.nodes)
+        else:
+            unknown = [layer for layer in self.layers if layer not in tree.layer_ids]
+            if unknown:
+                raise ValueError(
+                    f"{entry.name!r} can't be read for layers {unknown}: the tree "
+                    f"has layers {list(tree.layer_ids)}"
+                )
+            nodes = [node for layer in self.layers for node in tree.layer(layer)]
+        values = entry.computed(nodes)
+        if len(values) != len(nodes):
+            missing = [node for node in nodes if node not in values]
+            raise NotAvailable(f"{entry.name!r} is not computed for {missing}")
+        return values
 
 
 class InputNotAvailable(RuntimeError):

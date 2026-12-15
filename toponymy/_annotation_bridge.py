@@ -84,25 +84,6 @@ def copy_topics_to_layers(store, layers) -> None:
             )
 
 
-def has_producer_builder(builder):
-    """Whether a keyphrase builder can run as a producer.
-
-    It must have a produce method. A KeyphraseBuilder subclass that overrides
-    the legacy fit or fit_transform without also overriding produce returns False.
-    """
-    produce = getattr(type(builder), "produce", None)
-    if not callable(produce):
-        return False
-    if isinstance(builder, KeyphraseBuilder):
-        overrides_fit = (
-            type(builder).fit is not KeyphraseBuilder.fit
-            or type(builder).fit_transform is not KeyphraseBuilder.fit_transform
-        )
-        overrides_produce = type(builder).produce is not KeyphraseBuilder.produce
-        return overrides_produce or not overrides_fit
-    return True
-
-
 def copy_keyphrase_corpus_to_model(store, model):
     """Copies the keyphrase corpus from the store to the model's attributes."""
     model.object_x_keyphrase_matrix_ = store.object_x_keyphrase_matrix.value

@@ -25,6 +25,8 @@ from toponymy.keyphrases import (
     information_weighted_keyphrases,
     submodular_selection_information_keyphrases,
     KeyphraseVectorProducer,
+    KeyphraseCorpusProducer,
+    _texts_from_exemplars,
 )
 
 
@@ -39,8 +41,8 @@ def fitted_clusterer(clusterer, clusterable_vectors, object_vectors):
 
 @pytest.fixture
 def corpus(all_sentences, embedder):
-    """The keyphrase corpus, produced once for the module."""
-    built = KeyphraseBuilder(n_jobs=1).produce(objects=all_sentences)
+    """The keyphrase corpus"""
+    built = KeyphraseCorpusProducer(n_jobs=1).produce(objects=all_sentences)
     vectors = KeyphraseVectorProducer(embedder).produce(
         keyphrase_list=built["keyphrase_list"]
     )
@@ -106,45 +108,83 @@ def as_lists(layers_keyphrases):
     return [[list(keyphrases) for keyphrases in layer] for layer in layers_keyphrases]
 
 
-class TestKeyphraseBuilderProduce:
-    def test_matches_the_legacy_fit(self, all_sentences, corpus):
-        with pytest.warns(FutureWarning, match="produce"):
-            fitted = KeyphraseBuilder(n_jobs=1).fit(all_sentences)
+class TestKeyphraseCorpusProducer:
+    def test_matches_the_legacy_builder(self, all_sentences, corpus):
+        with pytest.warns(FutureWarning, match="KeyphraseCorpusProducer"):
+            builder = KeyphraseBuilder(n_jobs=1)
+        matrix, keyphrases, _ = builder.fit_transform(all_sentences)
 
-        assert fitted.keyphrase_list_ == corpus["keyphrase_list"]
-        difference = (
-            fitted.object_x_keyphrase_matrix_ != corpus["object_x_keyphrase_matrix"]
-        )
-        assert difference.nnz == 0
-
-    def test_sets_no_fitted_attributes(self, all_sentences):
-        builder = KeyphraseBuilder(n_jobs=1)
-
-        builder.produce(objects=all_sentences)
-
-        assert not hasattr(builder, "keyphrase_list_")
-        assert not hasattr(builder, "object_x_keyphrase_matrix_")
-
-    def test_applies_object_to_text(self, all_sentences, corpus):
-        objects = [{"text": sentence} for sentence in all_sentences]
-        builder = KeyphraseBuilder(n_jobs=1, object_to_text=lambda o: o["text"])
-
-        produced = builder.produce(objects=objects)
-
-        assert produced["keyphrase_list"] == corpus["keyphrase_list"]
+        assert keyphrases == corpus["keyphrase_list"]
+        assert (matrix != corpus["object_x_keyphrase_matrix"]).nnz == 0
 
     def test_declares_its_inputs_and_outputs(self, all_sentences):
-        produced = KeyphraseBuilder(n_jobs=1).produce(objects=all_sentences)
+        produced = KeyphraseCorpusProducer(n_jobs=1).produce(objects=all_sentences)
 
-        assert KeyphraseBuilder.inputs == ("objects",)
-        assert set(produced) == set(KeyphraseBuilder.outputs)
+        assert KeyphraseCorpusProducer().inputs == ("objects",)
+        assert set(produced) == set(KeyphraseCorpusProducer.outputs)
+
+    def test_non_text_objects_also_read_layer_0_exemplars(self):
+        producer = KeyphraseCorpusProducer(objects_are_text=False)
+
+        assert producer.inputs == ("objects", "exemplars", "exemplar_original_indices")
+        assert producer.input_specs["exemplars"].layers == (0,)
 
     def test_does_not_mutate_the_objects(self, all_sentences):
         objects = list(all_sentences)
 
-        KeyphraseBuilder(n_jobs=1).produce(objects=objects)
+        KeyphraseCorpusProducer(n_jobs=1).produce(objects=objects)
 
         assert objects == all_sentences
+
+    def test_non_text_keyphrases_come_from_the_exemplars(
+        self, fitted_clusterer, all_sentences
+    ):
+        class WritesExemplars:
+            """Each node's first three objects, as its exemplars."""
+
+            inputs = ("cluster_object_indices",)
+            outputs = ("exemplars", "exemplar_original_indices")
+
+            def annotate(self, unit, cluster_object_indices):
+                indices = [int(i) for i in cluster_object_indices[:3]]
+                return {
+                    "exemplars": [all_sentences[i] for i in indices],
+                    "exemplar_original_indices": indices,
+                }
+
+        store = Store.from_clusterer(fitted_clusterer, all_sentences)
+        executor = Executor(store)
+        assert executor.run(WritesExemplars(), nodes=store.tree.layer(0)) == {}
+
+        assert (
+            executor.run(KeyphraseCorpusProducer(objects_are_text=False, n_jobs=1))
+            == {}
+        )
+
+        # The same corpus as text objects whose only texts are the exemplars
+        texts = [""] * len(all_sentences)
+        for node in store.tree.layer(0):
+            indices = store.exemplar_original_indices[node]
+            for index, text in zip(indices, store.exemplars[node]):
+                texts[index] = text
+        expected = KeyphraseCorpusProducer(n_jobs=1).produce(objects=texts)
+        assert store.keyphrase_list.value == expected["keyphrase_list"]
+        matrix = store.object_x_keyphrase_matrix.value
+        assert (matrix != expected["object_x_keyphrase_matrix"]).nnz == 0
+
+        # Objects that aren't exemplars contribute nothing
+        non_exemplars = [i for i, text in enumerate(texts) if text == ""]
+        assert non_exemplars
+        assert matrix[non_exemplars].sum() == 0
+
+    def test_object_to_text_converts_each_object(self, all_sentences, corpus):
+        objects = [{"text": sentence} for sentence in all_sentences]
+
+        produced = KeyphraseCorpusProducer(
+            object_to_text=lambda o: o["text"], n_jobs=1
+        ).produce(objects=objects)
+
+        assert produced["keyphrase_list"] == corpus["keyphrase_list"]
 
 
 class TestKeyphraseVectorProducer:
@@ -179,22 +219,16 @@ class TestKeyphraseVectorProducer:
 def test_producers_write_the_corpus_through_the_executor(
     fitted_clusterer, all_sentences, embedder, corpus
 ):
-    store = Store.from_clusterer(fitted_clusterer)
-    store.add(CorpusEntry("object_texts", all_sentences))
+    store = Store.from_clusterer(fitted_clusterer, all_sentences)
     executor = Executor(store)
 
-    assert (
-        executor.run(
-            KeyphraseBuilder(n_jobs=1), input_names={"objects": "object_texts"}
-        )
-        == {}
-    )
+    assert executor.run(KeyphraseCorpusProducer(n_jobs=1)) == {}
     assert executor.run(KeyphraseVectorProducer(embedder)) == {}
 
-    assert store.keyphrase_list.value == corpus["keyphrase_list"]
-    np.testing.assert_allclose(
-        store.keyphrase_vectors.value, corpus["keyphrase_vectors"]
-    )
+
+def test_keyphrase_builder_is_deprecated():
+    with pytest.warns(FutureWarning, match="KeyphraseCorpusProducer"):
+        KeyphraseBuilder()
 
 
 # Tests that are the same across the keyphrase annotators are parametrized
@@ -392,3 +426,33 @@ def test_submodular_annotate_matches_legacy_on_a_layer_with_one_node(corpus, emb
         **SUBMODULAR_PARAMS,
     )
     assert as_lists([list(result["keyphrases"].values())]) == as_lists([expected])
+
+
+class TestTextsFromExemplars:
+    def test_places_each_exemplar_at_its_object(self):
+        texts = _texts_from_exemplars(
+            6,
+            {"a": ["red barn", "tractor"], "b": ["skyline"], "c": []},
+            {"a": [1, 4], "b": [3], "c": []},
+        )
+
+        assert texts == ["", "red barn", "", "skyline", "tractor", ""]
+
+    def test_accepts_numpy_indices(self):
+        texts = _texts_from_exemplars(3, {"a": ["x"]}, {"a": np.array([2])})
+
+        assert texts == ["", "", "x"]
+
+    @pytest.mark.parametrize(
+        "exemplars, indices, match",
+        [
+            ({"a": ["x", "y"]}, {"a": [1]}, "2 exemplars but 1 indices"),
+            ({"a": ["x"]}, {"a": [6]}, "outside the corpus"),
+            ({"a": ["x"]}, {"a": [-1]}, "outside the corpus"),
+            ({"a": ["x"], "b": ["y"]}, {"a": [2], "b": [2]}, "exemplar of two nodes"),
+        ],
+        ids=["length mismatch", "past the end", "negative", "duplicate"],
+    )
+    def test_rejects_misaligned_exemplars(self, exemplars, indices, match):
+        with pytest.raises(ValueError, match=match):
+            _texts_from_exemplars(6, exemplars, indices)

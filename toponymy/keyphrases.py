@@ -5,7 +5,7 @@ from sklearn.feature_extraction.text import CountVectorizer, ENGLISH_STOP_WORDS
 from joblib import Parallel, delayed, effective_n_jobs
 from functools import reduce
 from collections import Counter
-from toponymy.annotation import LayerInput, CorpusInput
+from toponymy.annotation import LayerInput, CorpusInput, AnnotationInput
 from toponymy.utility_functions import diversify_max_alpha as diversify
 from toponymy.embedding_wrappers import TextEmbedderProtocol
 from vectorizers.transformers import InformationWeightTransformer
@@ -25,14 +25,6 @@ Ngrammer = Callable[[str], List[str]]
 from typing import Union, overload, TypeVar, cast
 
 from warnings import warn
-
-_FIT_DEPRECATION = (
-    "KeyphraseBuilder.{method}() is deprecated and will be removed in a future "
-    "release. Use the builder as a producer instead. In a pipeline, run "
-    "executor.run(builder, input_names={{'objects': <corpus entry>}}) for the matrix"
-    " and keyphrase list, and then executor.run(KeyphraseVectorProducer(embedding_model))"
-    " for the vectors."
-)
 
 
 # Define a protocol for objects that behave like Tokenizers
@@ -390,19 +382,6 @@ class KeyphraseBuilder:
     objects are already short texts. For other kinds of topic modeling you may
     need to provide a function that converts objects to text.
 
-    It is also a producer: it reads the corpus and writes the keyphrase
-    vocabulary and count matrix to the store.
-
-    - inputs: ``objects``, the corpus, in the order the clusterer was fitted
-      on. Wire it to the store entry holding the corpus, e.g.
-      ``input_names={"objects": "object_texts"}``. ``object_to_text`` is
-      applied first, as in ``fit``.
-    - outputs: ``object_x_keyphrase_matrix`` must have one row for
-        each object of the corpus, in the order the clusterer was fitted on and ``keyphrase_list``.
-
-    Producing doesn't embed the keyphrases, and doesn't set the fitted
-    attributes; ``embedder`` is only used by the legacy ``fit``.
-
     Parameters
     ----------
     object_to_text : Optional[Callable[[Any], str]], optional
@@ -446,17 +425,7 @@ class KeyphraseBuilder:
     keyphrase_list_ : List[str]
         A list of keyphrases in the same order as columns in object_x_keyphrase_matrix.
 
-    Outputs
-    -------
-    Its ``object_x_keyphrase_matrix_`` must have one row for
-        each object of the corpus, in the order the clusterer was fitted on.
     """
-
-    inputs = ("objects",)
-    outputs = (
-        "object_x_keyphrase_matrix",
-        "keyphrase_list",
-    )
 
     def __init__(
         self,
@@ -479,45 +448,40 @@ class KeyphraseBuilder:
         self.min_occurrences = min_occurrences
         self.stop_words = stop_words
         self.n_jobs = n_jobs
-        if embedder is not None:
-            warn(
-                "KeyphraseBuilder(embedder=...) is deprecated: the builder will not continue to"
-                "embed keyphrases. Pass the embedding service to "
-                "KeyphraseVectorProducer(embedding_model) and use .produce instead.",
-                FutureWarning,
-                stacklevel=2,
-            )
         self.embedder = embedder
 
         # Handle verbose parameters
         _, self.verbose = handle_verbose_params(verbose=verbose, default_verbose=False)
+        warn(
+            "KeyphraseBuilder is deprecated and will be removed in a future release. "
+            "Use KeyphraseCorpusProducer for the keyphrase matrix and list, and "
+            "KeyphraseVectorProducer for the keyphrase vectors.",
+            FutureWarning,
+            stacklevel=2,
+        )
 
-    def produce(self, *, objects):
+    def fit(self, objects: List[Any]):
         if self.object_to_text is None:
             object_texts = objects
         else:
             object_texts = [self.object_to_text(obj) for obj in objects]
+
         if self.verbose:
             print("Building keyphrase matrix ... ")
 
-        matrix, keyphrases = build_object_x_keyphrase_matrix(
-            object_texts,
-            ngram_range=self.ngram_range,
-            tokenizer=self.tokenizer,
-            token_pattern=self.token_pattern,
-            max_features=self.max_features,
-            min_occurrences=self.min_occurrences,
-            stop_words=self.stop_words,
-            n_jobs=self.n_jobs,
-            verbose=self.verbose,
+        self.object_x_keyphrase_matrix_, self.keyphrase_list_ = (
+            build_object_x_keyphrase_matrix(
+                object_texts,
+                ngram_range=self.ngram_range,
+                tokenizer=self.tokenizer,
+                token_pattern=self.token_pattern,
+                max_features=self.max_features,
+                min_occurrences=self.min_occurrences,
+                stop_words=self.stop_words,
+                n_jobs=self.n_jobs,
+                verbose=self.verbose,
+            )
         )
-        return {"object_x_keyphrase_matrix": matrix, "keyphrase_list": keyphrases}
-
-    def fit(self, objects: List[Any]):
-        warn(_FIT_DEPRECATION.format(method="fit"), FutureWarning, stacklevel=2)
-        outputs = self.produce(objects=objects)
-        self.object_x_keyphrase_matrix_ = outputs["object_x_keyphrase_matrix"]
-        self.keyphrase_list_ = outputs["keyphrase_list"]
 
         if self.embedder is not None:
             if self.verbose:
@@ -538,15 +502,184 @@ class KeyphraseBuilder:
         """
         Fits the KeyphraseBuilder to the objects and returns the object x keyphrase matrix, keyphrase list, and keyphrase vectors.
         """
-        warn(
-            _FIT_DEPRECATION.format(method="fit_transform"), FutureWarning, stacklevel=2
-        )
         self.fit(objects)
         return (
             self.object_x_keyphrase_matrix_,
             self.keyphrase_list_,
             self.keyphrase_vectors_,
         )
+
+
+def _texts_from_exemplars(n_objects, exemplars, exemplar_original_indices):
+    """Each exemplar's text at its object's position, and "" for every other object.
+
+    Raises ValueError if a node's exemplars and indices differ in length, an index
+    is outside the corpus, or an object is an exemplar of two nodes.
+
+    Separated out fo r testing purposes.
+    """
+    texts = [""] * n_objects
+    placed = set()
+    for node, indices in exemplar_original_indices.items():
+        node_texts = exemplars[node]
+        if len(indices) != len(node_texts):
+            raise ValueError(
+                f"{node} has {len(node_texts)} exemplars but {len(indices)} indices"
+            )
+        for index, text in zip(indices, node_texts):
+            index = int(index)
+            if not 0 <= index < n_objects:
+                raise ValueError(
+                    f"exemplar index {index} of {node} is outside the corpus of "
+                    f"{n_objects} objects"
+                )
+            if index in placed:
+                raise ValueError(f"object {index} is an exemplar of two nodes")
+            placed.add(index)
+            texts[index] = text
+    return texts
+
+
+class KeyphraseCorpusProducer:
+    """
+    A class for building keyphrase count matrices from a list of objects. This can be useful
+    as keyphrases can be a more specific way of helping prompt an LLM for a topic name. To
+    make use of keyphrases you need to be able to convert objects to text. For basic
+    short-text topic modeling, you can use the default settings, which simply assumes
+    objects are already short texts. For other kinds of topic modeling you may
+    need to provide a function that converts objects to text.
+
+    For text objects, keyphrases come from the objects themselves. For objects that
+    aren't text, from the layer 0 exemplars' texts (made by the exemplar
+    annotators), with no text for the other objects, which then add nothing to the
+    keyphrases.
+
+    - inputs: ``objects``; and, if the objects aren't text, layer 0's ``exemplars``
+      and ``exemplar_original_indices``.
+    - outputs: ``object_x_keyphrase_matrix``, ``keyphrase_list``.
+
+    Parameters
+    ----------
+    objects_are_text : bool, optional
+        Whether the objects are text, by default True.
+    object_to_text : Optional[Callable[[Any], str]], optional
+        A function that converts objects to text, by default None. If None, it is assumed that the objects are strings.
+        An example of another case would be if objects were images and this function was a
+        zero-short image captioning model.
+
+    ngram_range : Tuple[int, int], optional
+        The range of n-grams to consider, by default (1, 4).
+
+    tokenizer : Optional[TokenizerLike], optional
+        A tokenizer object that has encode and decode methods, by default None. If None, a CountVectorizer is used.
+
+    token_pattern : str, optional
+        The regular expression pattern to use for tokenization, by default "(?u)\\b\\w[-'\\w]+\\b".
+
+    max_features : int, optional
+        The maximum number of features to consider, by default 50_000.
+
+    min_occurrences : int, optional
+        The minimum number of occurrences for a keyphrase to be included, by default 2, so keyphrases have to re-occur.
+
+    stop_words : FrozenSet[str], optional
+        The set of stop words to use, by default sklearn.feature_extraction.text.ENGLISH_STOP_WORDS.
+
+    n_jobs : int, optional
+        The number of jobs to use in parallel processing, by default -1. If -1, all available cores are used.
+
+    verbose : bool, optional
+        Whether to show progress bars and verbose output. If True, shows all output. If False, suppresses all output.
+
+    Attributes
+    ----------
+
+    object_x_keyphrase_matrix_ : scipy.sparse.spmatrix
+        A sparse count matrix of keyphrases in the objects.
+
+    keyphrase_list_ : List[str]
+        A list of keyphrases in the same order as columns in object_x_keyphrase_matrix.
+
+    Outputs
+    -------
+    Its ``object_x_keyphrase_matrix_`` must have one row for
+        each object of the corpus, in the order the clusterer was fitted on.
+    """
+
+    @property
+    def inputs(self):
+        if self.objects_are_text:
+            return ("objects",)
+        return ("objects", "exemplars", "exemplar_original_indices")
+
+    @property
+    def input_specs(self):
+        if self.objects_are_text:
+            return "corpus"
+        layer_0 = AnnotationInput(layers=(0,))
+        return {
+            "objects": "corpus",
+            "exemplars": layer_0,
+            "exemplar_original_indices": layer_0,
+        }
+
+    outputs = (
+        "object_x_keyphrase_matrix",
+        "keyphrase_list",
+    )
+
+    def __init__(
+        self,
+        objects_are_text=True,
+        object_to_text: Optional[Callable[[Any], str]] = None,
+        ngram_range: Tuple[int, int] = (1, 4),
+        tokenizer: Optional[TokenizerLike] = None,
+        token_pattern: str = "(?u)\\b\\w[-'\\w]+\\b",
+        max_features: int = 50_000,
+        min_occurrences: int = 2,
+        stop_words: FrozenSet[str] = ENGLISH_STOP_WORDS,
+        n_jobs: int = -1,
+        verbose: bool = None,
+    ):
+        self.objects_are_text = objects_are_text
+        self.object_to_text = object_to_text
+        self.ngram_range = ngram_range
+        self.tokenizer = tokenizer
+        self.token_pattern = token_pattern
+        self.max_features = max_features
+        self.min_occurrences = min_occurrences
+        self.stop_words = stop_words
+        self.n_jobs = n_jobs
+
+        # Handle verbose parameters
+        _, self.verbose = handle_verbose_params(verbose=verbose, default_verbose=False)
+
+    def produce(self, *, objects, exemplars=None, exemplar_original_indices=None):
+        if not self.objects_are_text:
+            texts = _texts_from_exemplars(
+                len(objects), exemplars, exemplar_original_indices
+            )
+        else:
+            texts = objects
+        if self.object_to_text is not None:
+            # Kept the name here to replicate KeyphraseBuilder behaviour. Since it runs on
+            # text as well, `object_to_text` seems like a misnomer
+            texts = [self.object_to_text(obj) for obj in objects]
+        if self.verbose:
+            print("Building keyphrase matrix ... ")
+
+        matrix, keyphrases = build_object_x_keyphrase_matrix(
+            texts,
+            ngram_range=self.ngram_range,
+            tokenizer=self.tokenizer,
+            token_pattern=self.token_pattern,
+            max_features=self.max_features,
+            min_occurrences=self.min_occurrences,
+            stop_words=self.stop_words,
+            n_jobs=self.n_jobs,
+            verbose=self.verbose,
+        )
+        return {"object_x_keyphrase_matrix": matrix, "keyphrase_list": keyphrases}
 
 
 class KeyphraseVectorProducer:
