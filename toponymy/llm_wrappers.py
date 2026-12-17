@@ -626,7 +626,6 @@ class LLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
         get_topic_name_regex=GET_TOPIC_NAME_REGEX,
         max_tokens: int | None = None,
     ) -> str | tuple:
-
         result = self._generate_topic_name_with_raw_response(
             prompt,
             temperature=temperature,
@@ -920,7 +919,6 @@ class LLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
 
 
 class AsyncLLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
-
     async def _call_single_llm(
         self, prompt: Dict[str, Any], temperature: float, max_tokens: int
     ) -> str:
@@ -1628,7 +1626,6 @@ class LLMWrapperImportError(ImportError):
 
 
 class FailedImportLLMWrapper(LLMWrapper):
-
     @classmethod
     def _import_error_message(cls):
         return f"Failed to import LLMWrapper for {cls.__name__}. This is likely because the required package is not installed. Please install the required package and try again."
@@ -1729,6 +1726,9 @@ try:
         UnprocessableEntityError,
     )
 
+    # Drop things like temperature when models (e.g. Gemini) don't support it
+    litellm.drop_params = True
+
     class LiteLLMNamer(LLMWrapper):
         """
         Provides access to any LLM supported by LiteLLM using a unified interface.
@@ -1828,7 +1828,6 @@ try:
             provider_kwargs: dict[str, Any] | None = None,
             callback: DebugCallback | None = None,
         ):
-
             self.api_key = api_key
             self.model = model
             self.api_base = api_base
@@ -1908,6 +1907,16 @@ try:
                 self._resolved_use_json_object = self._detect_json_object_support()
             return self._resolved_use_json_object
 
+        def _should_use_temperature(self) -> bool:
+            try:
+                supported = litellm.get_supported_openai_params(model=self.model)
+                return "temperature" in (supported or [])
+            except Exception:
+                logger.warning(
+                    f"Failed to detect temperature support for model {self.model}, assuming not supported"
+                )
+                return False
+
         def _provider_kwargs(
             self,
             messages,
@@ -1931,6 +1940,9 @@ try:
 
             if self._should_use_json_object():
                 kwargs["response_format"] = {"type": "json_object"}
+
+            if not self._should_use_temperature():
+                del kwargs["temperature"]
 
             return kwargs
 
@@ -2130,7 +2142,6 @@ try:
             provider_kwargs: dict[str, Any] | None = None,
             callback: DebugCallback | None = None,
         ):
-
             self.api_key = api_key
             self.model = model
             self.api_base = api_base
@@ -2209,6 +2220,16 @@ try:
                 self._resolved_use_json_object = self._detect_json_object_support()
             return self._resolved_use_json_object
 
+        def _should_use_temperature(self) -> bool:
+            try:
+                supported = litellm.get_supported_openai_params(model=self.model)
+                return "temperature" in (supported or [])
+            except Exception:
+                logger.warning(
+                    f"Failed to detect temperature support for model {self.model}, assuming not supported"
+                )
+                return False
+
         def _provider_kwargs(
             self,
             messages,
@@ -2233,6 +2254,9 @@ try:
 
             if self._should_use_json_object():
                 kwargs["response_format"] = {"type": "json_object"}
+
+            if not self._should_use_temperature():
+                del kwargs["temperature"]
 
             return kwargs
 
@@ -2334,7 +2358,6 @@ except Exception as e:
             super().__init__(*args, **kwds)
 
     class AsyncLiteLLMNamer(FailedImportAsyncLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
@@ -3058,7 +3081,6 @@ try:
 except ImportError:
 
     class LlamaCppNamer(FailedImportLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
@@ -3229,12 +3251,10 @@ try:
 except:
 
     class HuggingFaceNamer(FailedImportLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
     class AsyncHuggingFaceNamer(FailedImportAsyncLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
@@ -3429,12 +3449,10 @@ try:
 except ImportError:
 
     class VLLMNamer(FailedImportLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
     class AsyncVLLMNamer(FailedImportAsyncLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
@@ -3700,12 +3718,10 @@ try:
 except:
 
     class CohereNamer(FailedImportLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
     class AsyncCohereNamer(FailedImportAsyncLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
@@ -3972,7 +3988,6 @@ try:
 except:
 
     class BatchAnthropicNamer(FailedImportAsyncLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
@@ -4871,13 +4886,12 @@ try:
 except ImportError:
 
     class BatchAzureAINamer(FailedImportAsyncLLMWrapper):
-
         def __init__(self, *args, **kwds):
             super().__init__(*args, **kwds)
 
 
 def GoogleGeminiNamer(
-    model: str = "gemini-2.5-flash-lite",
+    model: str = "gemini-3.5-flash-lite",
     api_key: str | None = None,
     api_base: str | None = None,
     llm_specific_instructions: str | None = None,
@@ -4893,8 +4907,8 @@ def GoogleGeminiNamer(
     Parameters
     ----------
     model : str, optional
-        Google Gemini model to use. Default is "gemini-2.5-flash-lite".
-        May be in LiteLLM format ("google/gemini-2.5-flash-lite")
+        Google Gemini model to use. Default is "gemini-3.5-flash-lite".
+        May be in LiteLLM format ("google/gemini-3.5-flash-lite")
     api_key : str, optional
         Google Gemini API key. Falls back to the GEMINI_API_KEY environment variable.
     api_base : str, optional
@@ -4936,7 +4950,7 @@ def GoogleGeminiNamer(
 
     Using a different model::
 
-        namer = GoogleGeminiNamer(model="gemini-2.5-flash-lite",api_key="my-api-key")
+        namer = GoogleGeminiNamer(model="gemini-3.5-flash-lite",api_key="my-api-key")
 
     Using an Anthropic-compatible local server::
 
@@ -4972,7 +4986,7 @@ def GoogleGeminiNamer(
 
 
 def AsyncGoogleGeminiNamer(
-    model: str = "gemini-2.5-flash-lite",
+    model: str = "gemini-3.5-flash-lite",
     api_key: str | None = None,
     api_base: str | None = None,
     llm_specific_instructions: str | None = None,
@@ -4989,8 +5003,8 @@ def AsyncGoogleGeminiNamer(
     Parameters
     ----------
     model : str, optional
-        Google Gemini model to use. Default is "gemini-2.5-flash-lite", Must be in LiteLLM format ("google/gemini-2.5-flash-lite")
-        or bare Google Gemini format ("gemini-2.5-flash-lite") — both are accepted.
+        Google Gemini model to use. Default is "gemini-3.5-flash-lite", Must be in LiteLLM format ("google/gemini-3.5-flash-lite")
+        or bare Google Gemini format ("gemini-3.5-flash-lite") — both are accepted.
     api_key : str, optional
         Google Gemini API key. Falls back to the GEMINI_API_KEY environment variable.
     api_base : str, optional
@@ -5034,7 +5048,7 @@ def AsyncGoogleGeminiNamer(
 
     Using a different model::
 
-        namer = AsyncGoogleGeminiNamer(model="gemini-2.5-flash-lite",api_key="my-api-key")
+        namer = AsyncGoogleGeminiNamer(model="gemini-3.5-flash-lite",api_key="my-api-key")
 
     Using an Anthropic-compatible local server::
 
