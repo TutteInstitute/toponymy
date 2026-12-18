@@ -22,6 +22,12 @@ on:
         type: string
         default: ''
     secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      COHERE_API_KEY:
+        required: false
+      GEMINI_API_KEY:
+        required: false
       OPENAI_API_KEY:
         required: false
 
@@ -174,6 +180,9 @@ jobs:
     - name: Run external tests
       if: inputs.suite == 'external'
       env:
+        ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       run: |
         if [[ -z "$OPENAI_API_KEY" ]]; then

@@ -454,7 +454,7 @@ def test_async_gemini_namer_returns_litellm_namer():
 def test_async_gemini_namer_default():
     namer = AsyncGoogleGeminiNamer(api_key="dummy")
 
-    assert namer.model == "gemini/gemini-2.5-flash-lite"
+    assert namer.model == "gemini/gemini-3.5-flash-lite"
     assert namer.use_json_object is True
     assert namer.disable_system_prompts is False
 
