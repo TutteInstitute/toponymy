@@ -841,6 +841,36 @@ def test_async_litellm_should_use_json_object(
         mock_detect.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "supported,expected",
+    [
+        (["temperature", "max_tokens"], True),
+        (["max_tokens"], False),
+        (None, True),
+        (RuntimeError("unmapped model"), True),
+    ],
+)
+def test_async_litellm_temperature_only_dropped_when_known_unsupported(
+    supported, expected
+):
+    wrapper = AsyncLiteLLMNamer(
+        model="gemini/gemini-3.5-flash-lite", use_json_object=False
+    )
+    patch_kwargs = (
+        {"side_effect": supported}
+        if isinstance(supported, Exception)
+        else {"return_value": supported}
+    )
+
+    with patch("litellm.get_supported_openai_params", **patch_kwargs) as mock_supported:
+        first = wrapper._provider_kwargs([], temperature=0.4, max_tokens=10)
+        second = wrapper._provider_kwargs([], temperature=0.4, max_tokens=10)
+
+    assert ("temperature" in first) is expected
+    assert ("temperature" in second) is expected
+    assert mock_supported.call_count == 1
+
+
 @pytest.mark.asyncio
 async def test_async_litellm_system_prompt_probe_falls_back_and_caches(
     async_litellm_wrapper,

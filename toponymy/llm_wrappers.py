@@ -1726,9 +1726,6 @@ try:
         UnprocessableEntityError,
     )
 
-    # Drop things like temperature when models (e.g. Gemini) don't support it
-    litellm.drop_params = True
-
     class LiteLLMNamer(LLMWrapper):
         """
         Provides access to any LLM supported by LiteLLM using a unified interface.
@@ -1839,6 +1836,7 @@ try:
             )
             self.use_json_object = use_json_object  # set by user
             self._resolved_use_json_object: bool | None = None  # set internally
+            self._resolved_use_temperature: bool | None = None  # set internally
             self.disable_system_prompts = disable_system_prompts
             self._system_prompt_capability: bool | None = None
             self.max_tokens_topic_name = max_tokens_topic_name
@@ -1907,15 +1905,22 @@ try:
                 self._resolved_use_json_object = self._detect_json_object_support()
             return self._resolved_use_json_object
 
-        def _should_use_temperature(self) -> bool:
+        def _detect_temperature_support(self) -> bool:
+            # Only a known list without "temperature" (e.g. Gemini 3.5
+            # Flash-Lite) counts as unsupported; unknown models keep it.
             try:
                 supported = litellm.get_supported_openai_params(model=self.model)
-                return "temperature" in (supported or [])
             except Exception:
                 logger.warning(
-                    f"Failed to detect temperature support for model {self.model}, assuming not supported"
+                    f"Failed to detect temperature support for model {self.model}, assuming supported"
                 )
-                return False
+                return True
+            return supported is None or "temperature" in supported
+
+        def _should_use_temperature(self) -> bool:
+            if self._resolved_use_temperature is None:
+                self._resolved_use_temperature = self._detect_temperature_support()
+            return self._resolved_use_temperature
 
         def _provider_kwargs(
             self,
@@ -2157,6 +2162,7 @@ try:
 
             self.use_json_object = use_json_object
             self._resolved_use_json_object: bool | None = None
+            self._resolved_use_temperature: bool | None = None
             self.disable_system_prompts = disable_system_prompts
             self._system_prompt_capability: bool | None = None
             self.max_tokens_topic_name = max_tokens_topic_name
@@ -2220,15 +2226,22 @@ try:
                 self._resolved_use_json_object = self._detect_json_object_support()
             return self._resolved_use_json_object
 
-        def _should_use_temperature(self) -> bool:
+        def _detect_temperature_support(self) -> bool:
+            # Only a known list without "temperature" (e.g. Gemini 3.5
+            # Flash-Lite) counts as unsupported; unknown models keep it.
             try:
                 supported = litellm.get_supported_openai_params(model=self.model)
-                return "temperature" in (supported or [])
             except Exception:
                 logger.warning(
-                    f"Failed to detect temperature support for model {self.model}, assuming not supported"
+                    f"Failed to detect temperature support for model {self.model}, assuming supported"
                 )
-                return False
+                return True
+            return supported is None or "temperature" in supported
+
+        def _should_use_temperature(self) -> bool:
+            if self._resolved_use_temperature is None:
+                self._resolved_use_temperature = self._detect_temperature_support()
+            return self._resolved_use_temperature
 
         def _provider_kwargs(
             self,
