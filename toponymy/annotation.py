@@ -1031,8 +1031,10 @@ class Store(Mapping[str, Any]):
     ) -> Self:
         """Build a store from a fitted clusterer.
 
-        The store always holds the clusterer's tree and ``cluster_object_indices``,
-        the positions of each node's objects in the corpus. It adds:
+        The store always holds the clusterer's tree, ``cluster_object_indices``,
+        the positions of each node's objects in the corpus, and
+        ``relative_height``, how high each node's layer is, from 0 (bottom) to
+        1 (top). It adds:
 
         - ``cluster_centroid``, if ``object_vectors`` is given: the mean of each
           node's vectors;
@@ -1098,7 +1100,11 @@ class Store(Mapping[str, Any]):
         for node in tree.nodes:
             indices[node] = members_by_layer[node.layer][node.cluster]
 
-        annotations: list[BaseAnnotation[Any]] = [indices]
+        height = Annotation("relative_height", tree)
+        for node in tree.nodes:
+            height[node] = node.layer / max(tree.n_layers - 1, 1)
+
+        annotations: list[BaseAnnotation[Any]] = [indices, height]
 
         if objects is not None:
             cluster_objects = IndexedAnnotation(
@@ -1321,6 +1327,43 @@ class Store(Mapping[str, Any]):
             for name, entry in self._entries.items()
         )
         return f"{cls}({parts})"
+
+    # How notebooks group the entries; anything not listed is a result
+    _DISPLAY_GROUPS = {
+        "Models": ("llm", "embedder"),
+        "Data": ("objects", "cluster_objects", "cluster_object_vectors"),
+        "Clusters": ("cluster_object_indices", "cluster_centroid", "relative_height"),
+    }
+
+    def _repr_pretty_(self, p, cycle):
+        """The grouped, multi-line display used by notebooks."""
+
+        def status(entry):
+            if isinstance(entry, BaseAnnotation):
+                return f"{len(entry)}/{len(self.tree)}"
+            return entry.state.value
+
+        listed = {name for names in self._DISPLAY_GROUPS.values() for name in names}
+        groups = {
+            "Results": [name for name in self._entries if name not in listed],
+            **{
+                title: [name for name in names if name in self._entries]
+                for title, names in self._DISPLAY_GROUPS.items()
+            },
+        }
+        width = max(map(len, self._entries), default=0) + 4
+        lines = [
+            f"{type(self).__name__}: {len(self.tree)} nodes "
+            f"in {self.tree.n_layers} layers"
+        ]
+        for title, names in groups.items():
+            if names:
+                lines += ["", title]
+                lines += [
+                    f"    {name:<{width}}{status(self._entries[name])}"
+                    for name in names
+                ]
+        p.text("\n".join(lines))
 
 
 class Order(Enum):
@@ -2281,6 +2324,34 @@ class Executor:
 
         return specs, reads_from, writes_to, new_outputs
 
+    def _is_incomplete(self, unit, store_names):
+        nodes = (unit,) if isinstance(unit, NodeId) else unit
+        return any(
+            name not in self.store
+            or self.store[name].states[node] is not EntryState.COMPUTED
+            for name in store_names
+            for node in nodes
+        )
+
+    def _check_partly_seeded(self, source, writes_to, new_outputs):
+        """Raise if running would overwrite values that were put in the store."""
+
+        def has_values(entry):
+            if isinstance(entry, BaseAnnotation):
+                return len(entry) > 0
+            return entry.state is EntryState.COMPUTED
+
+        seeded = [
+            name
+            for name in writes_to.values()
+            if name in self.store and has_values(self.store[name])
+        ]
+        if new_outputs and seeded:
+            raise ValueError(
+                f"the store has {seeded} but not {new_outputs}; running "
+                f"{type(source).__name__} would overwrite them"
+            )
+
     def _prepare_annotator_run(
         self,
         annotator: Annotator,
@@ -2289,6 +2360,7 @@ class Executor:
         nodes: Iterable[NodeId] | None = None,
         input_names: Mapping[str, str] | None = None,
         output_names: Mapping[str, str] | None = None,
+        rerun: str = "incomplete",
     ) -> AnnotatorRunContext:
 
         _validate_annotator_contract(annotator, mode)
@@ -2301,6 +2373,8 @@ class Executor:
             input_names=input_names,
             output_names=output_names,
         )
+        if rerun == "incomplete":
+            self._check_partly_seeded(annotator, writes_to, new_outputs)
 
         run_specs = {
             input_name: spec
@@ -2401,6 +2475,9 @@ class Executor:
         else:
             raise ValueError("a multinode annotator needs an input that defines groups")
 
+        if rerun == "incomplete":
+            units = [u for u in units if self._is_incomplete(u, writes_to.values())]
+
         strategy = getattr(
             annotator,
             "execution_strategy",
@@ -2456,7 +2533,9 @@ class Executor:
         nodes: Iterable[NodeId] | None,
         input_names: Mapping[str, str] | None,
         output_names: Mapping[str, str] | None,
-    ) -> ProducerRunContext:
+        rerun: str = "incomplete",
+    ) -> ProducerRunContext | None:
+        """The run's context, or None if there is nothing to do."""
         if nodes is not None:
             raise ValueError(
                 f"{type(producer).__name__} is a producer, which runs once for "
@@ -2471,6 +2550,13 @@ class Executor:
             input_names=input_names,
             output_names=output_names,
         )
+        if rerun == "incomplete":
+            if not new_outputs and all(
+                self.store[name].state is EntryState.COMPUTED
+                for name in writes_to.values()
+            ):
+                return None
+            self._check_partly_seeded(producer, writes_to, new_outputs)
         inputs = self._read_run_inputs(
             producer, specs, reads_from, set(producer.inputs)
         )
@@ -2552,15 +2638,28 @@ class Executor:
                     failures,
                 )
 
-    def _check_execution_mode(self, annotator, expected):
-        mode = getattr(annotator, "execution_mode", "sync")
+    def _check_execution_mode(self, source, input_names=None, expected=None):
+        """Return "sync" or "async"; raise if it isn't the ``expected`` one.
+
+        If the source's ``execution_mode`` is None, it follows the LLM it reads.
+        """
+        from toponymy.llm_wrappers import llm_execution_mode
+
+        mode = getattr(source, "execution_mode", "sync")
+        if mode is None:
+            spec = parse_annotator_input_specs(source)["llm"]
+            name = (input_names or {}).get("llm", spec.source or "llm")
+            if name not in self.store:
+                raise KeyError(f"missing input entries: {[name]}")
+            mode = llm_execution_mode(self.store[name].value)
         if mode not in {"sync", "async"}:
             raise ValueError(f"unsupported execution mode: {mode!r}")
-        if mode != expected:
+        if expected is not None and mode != expected:
             raise TypeError(
-                f"{type(annotator).__name__} has execution_mode={mode!r}; "
+                f"{type(source).__name__} has execution_mode={mode!r}; "
                 f"use {'arun' if mode == 'async' else 'run'}"
             )
+        return mode
 
     def _run_annotator(
         self,
@@ -2569,6 +2668,7 @@ class Executor:
         nodes: Iterable[NodeId] | None = None,
         input_names: Mapping[str, str] | None = None,
         output_names: Mapping[str, str] | None = None,
+        rerun: str = "incomplete",
     ) -> dict[NodeId | tuple[NodeId, ...], str]:
         """Run an annotator with execution mode 'sync', reading and writing the store names given by
         input_names={kwarg: store_name} and output_names={output: store_name}.
@@ -2584,6 +2684,7 @@ class Executor:
             nodes=nodes,
             input_names=input_names,
             output_names=output_names,
+            rerun=rerun,
         )
         failures = {}
 
@@ -2603,6 +2704,7 @@ class Executor:
         nodes: Iterable[NodeId] | None = None,
         input_names: Mapping[str, str] | None = None,
         output_names: Mapping[str, str] | None = None,
+        rerun: str = "incomplete",
     ) -> dict[NodeId | tuple[NodeId, ...], str]:
         """Run an annotator with execution mode 'async', reading and writing the store names given by
         input_names={kwarg: store_name} and output_names={output: store_name}.
@@ -2618,6 +2720,7 @@ class Executor:
             nodes=nodes,
             input_names=input_names,
             output_names=output_names,
+            rerun=rerun,
         )
         failures = {}
 
@@ -2649,28 +2752,38 @@ class Executor:
             self.store[store_name].fail(reason)
         return {store_name: reason for store_name in context.writes_to.values()}
 
-    def _run_producer(self, producer, *, nodes, input_names, output_names):
+    def _run_producer(
+        self, producer, *, nodes, input_names, output_names, rerun="incomplete"
+    ):
         context = self._prepare_producer_run(
             producer,
             "sync",
             nodes=nodes,
             input_names=input_names,
             output_names=output_names,
+            rerun=rerun,
         )
+        if context is None:  # everything is already computed
+            return {}
         try:
             result = producer.produce(**context.inputs)
         except Exception as error:
             return self._fail_producer_run(context, error)
         return self._commit_producer_result(context, result)
 
-    async def _arun_producer(self, producer, *, nodes, input_names, output_names):
+    async def _arun_producer(
+        self, producer, *, nodes, input_names, output_names, rerun="incomplete"
+    ):
         context = self._prepare_producer_run(
             producer,
             "async",
             nodes=nodes,
             input_names=input_names,
             output_names=output_names,
+            rerun=rerun,
         )
+        if context is None:  # everything is already computed
+            return {}
         try:
             result = await producer.aproduce(**context.inputs)
         except Exception as error:
@@ -2684,24 +2797,27 @@ class Executor:
         nodes: Iterable[NodeId] | None = None,
         input_names: Mapping[str, str] | None = None,
         output_names: Mapping[str, str] | None = None,
+        rerun: str = "incomplete",
     ) -> dict[NodeId | tuple[NodeId, ...] | str, str]:
         """Run an annotator or producer with execution mode 'async'.
 
         See ``run`` for the arguments, return value and errors.
         """
-        self._check_execution_mode(source, "async")
+        self._check_execution_mode(source, input_names, expected="async")
         if _source_kind(source) == "producer":
             return await self._arun_producer(
                 source,
                 nodes=nodes,
                 input_names=input_names,
                 output_names=output_names,
+                rerun=rerun,
             )
         return await self._arun_annotator(
             source,
             nodes=nodes,
             input_names=input_names,
             output_names=output_names,
+            rerun=rerun,
         )
 
     def run(
@@ -2711,6 +2827,7 @@ class Executor:
         nodes: Iterable[NodeId] | None = None,
         input_names: Mapping[str, str] | None = None,
         output_names: Mapping[str, str] | None = None,
+        rerun: str = "incomplete",
     ) -> dict[NodeId | tuple[NodeId, ...] | str, str]:
         """Run an annotator or a producer against the store.
 
@@ -2730,26 +2847,28 @@ class Executor:
         ``InputNotAvailable``, writing nothing, if it exists but a required run
         input's value isn't available.
         """
-        if getattr(source, "execution_mode", "sync") == "async":
+        if self._check_execution_mode(source, input_names) == "async":
             return run_async(
                 self.arun(
                     source,
                     nodes=nodes,
                     input_names=input_names,
                     output_names=output_names,
+                    rerun=rerun,
                 )
             )
-        self._check_execution_mode(source, "sync")
         if _source_kind(source) == "producer":
             return self._run_producer(
                 source,
                 nodes=nodes,
                 input_names=input_names,
                 output_names=output_names,
+                rerun=rerun,
             )
         return self._run_annotator(
             source,
             nodes=nodes,
             input_names=input_names,
             output_names=output_names,
+            rerun=rerun,
         )

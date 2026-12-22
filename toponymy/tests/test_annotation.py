@@ -966,7 +966,7 @@ def test_store_from_clusterer_defaults_to_indices_only(
 ):
     store = Store.from_clusterer(two_layer_clusterer)
 
-    assert set(store) == {"cluster_object_indices"}
+    assert set(store) == {"cluster_object_indices", "relative_height"}
     assert store.tree == AnnotationTree.from_clusterer(two_layer_clusterer)
     for annotation in store.values():
         assert all(s is EntryState.COMPUTED for s in annotation.states.values())
@@ -1002,6 +1002,7 @@ def test_store_from_clusterer_adds_objects_and_vectors_when_given(
         "cluster_objects",
         "cluster_object_vectors",
         "objects",
+        "relative_height",
     }
     for node in store.tree.nodes:
         indices = store.cluster_object_indices[node]
@@ -2333,7 +2334,7 @@ class TestSourceDispatch:
         Executor(topic_store).run(Dual("sync"))
         assert topic_store.via[NodeId(0, 0)] == "sync"
 
-        Executor(topic_store).run(Dual("async"))
+        Executor(topic_store).run(Dual("async"), rerun="all")
         assert topic_store.via[NodeId(0, 0)] == "async"
 
 
@@ -2839,7 +2840,7 @@ class TestReadingThisRunsOutputs:
         executor = Executor(topic_store)
         executor.run(CountDescendants())
 
-        failures = executor.run(CountDescendants(fail_on={NodeId(1, 2)}))
+        failures = executor.run(CountDescendants(fail_on={NodeId(1, 2)}), rerun="all")
 
         assert list(failures) == [NodeId(1, 2)]
         assert topic_store.count[NodeId(1, 2)] == 4
@@ -2856,7 +2857,7 @@ class TestReadingThisRunsOutputs:
         executor = Executor(topic_store)
         executor.run(LayerTotals())
 
-        failures = executor.run(LayerTotals(fail_layer=1))
+        failures = executor.run(LayerTotals(fail_layer=1), rerun="all")
 
         assert list(failures) == [tuple(topic_store.tree.layer(1))]
         assert topic_store.total[NodeId(1, 2)] == 4
@@ -2865,7 +2866,7 @@ class TestReadingThisRunsOutputs:
         executor = Executor(topic_store)
         executor.run(LayerTotals())
 
-        failures = executor.run(LayerTotals(leave_out=NodeId(0, 3)))
+        failures = executor.run(LayerTotals(leave_out=NodeId(0, 3)), rerun="all")
 
         assert failures == {NodeId(0, 3): "'total': no value returned"}
         assert topic_store.total[NodeId(0, 3)] == 1
@@ -3014,3 +3015,122 @@ class TestAnnotationInput:
         with pytest.raises(ValueError, match="which this run also writes"):
             Executor(topic_store).run(RewritesTopic())
         assert topic_store.topic[NodeId(0, 0)] == "T0-0"
+
+
+def test_store_from_clusterer_adds_each_nodes_relative_height(two_layer_clusterer):
+    store = Store.from_clusterer(two_layer_clusterer)
+
+    assert {store.relative_height[n] for n in store.tree.layer(0)} == {0.0}
+    assert {store.relative_height[n] for n in store.tree.layer(1)} == {1.0}
+
+
+class TestRerun:
+    class Records:
+        """Annotator that records the nodes it ran on."""
+
+        inputs = ("topic",)
+        outputs = ("x",)
+
+        def __init__(self, fail_on=()):
+            self.fail_on = set(fail_on)
+            self.ran = []
+
+        def annotate(self, unit, topic):
+            self.ran.append(unit)
+            if unit in self.fail_on:
+                raise RuntimeError("boom")
+            return {"x": topic}
+
+    class CountsRuns:
+        """Producer that writes how many times it has run."""
+
+        inputs = ()
+        outputs = ("runs",)
+
+        def __init__(self):
+            self.runs = 0
+
+        def produce(self):
+            self.runs += 1
+            return {"runs": self.runs}
+
+    class TwoOutputs:
+        inputs = ()
+        outputs = ("a", "b")
+
+        def annotate(self, unit):
+            return {"a": "new", "b": "new"}
+
+    def test_a_second_run_does_nothing_by_default(self, topic_store):
+        executor = Executor(topic_store)
+        executor.run(self.Records())
+        second = self.Records()
+
+        assert executor.run(second) == {}
+        assert second.ran == []
+
+    def test_all_runs_every_node_again(self, topic_store):
+        executor = Executor(topic_store)
+        executor.run(self.Records())
+        second = self.Records()
+
+        executor.run(second, rerun="all")
+
+        assert second.ran == list(topic_store.tree.nodes)
+
+    def test_incomplete_runs_nodes_that_are_empty_or_failed(self, topic_store):
+        empty, failed = NodeId(0, 0), NodeId(1, 2)
+        executor = Executor(topic_store)
+        executor.run(self.Records(fail_on={failed}))
+        del topic_store["x"][empty]
+        second = self.Records()
+
+        assert executor.run(second) == {}
+        assert second.ran == [empty, failed]
+        assert len(topic_store["x"]) == len(topic_store.tree)
+
+    def test_incomplete_runs_the_whole_group_of_a_missing_node(self, topic_store):
+        executor = Executor(topic_store)
+        executor.run(LayerSizeAnnotator())
+        del topic_store["layer_size"][NodeId(0, 3)]
+        second = LayerSizeAnnotator()
+
+        executor.run(second)
+
+        assert second.units == [tuple(topic_store.tree.layer(0))]
+
+    def test_a_producer_runs_again_only_with_all(self, topic_store):
+        executor = Executor(topic_store)
+        producer = self.CountsRuns()
+
+        executor.run(producer)
+        assert executor.run(producer) == {}
+        assert topic_store.runs.value == 1
+
+        executor.run(producer, rerun="all")
+        assert topic_store.runs.value == 2
+
+    def test_an_async_producer_does_not_run_again_by_default(self, topic_store):
+        class AsyncCountsRuns(self.CountsRuns):
+            execution_mode = "async"
+
+            async def aproduce(self):
+                return self.produce()
+
+        executor = Executor(topic_store)
+        producer = AsyncCountsRuns()
+
+        executor.run(producer)
+
+        assert executor.run(producer) == {}
+        assert topic_store.runs.value == 1
+
+    def test_incomplete_does_not_overwrite_a_partly_seeded_store(self, topic_store):
+        seeded = Annotation("a", topic_store.tree)
+        seeded[NodeId(0, 0)] = "mine"
+        topic_store.add(seeded)
+
+        with pytest.raises(ValueError, match="would overwrite"):
+            Executor(topic_store).run(self.TwoOutputs())
+        assert topic_store.a[NodeId(0, 0)] == "mine"
+        assert "b" not in topic_store

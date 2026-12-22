@@ -14,13 +14,13 @@ from tenacity import (
 
 
 from toponymy.annotation import (
-    AnnotationTree,
     DescendantsInput,
     GroupDescendantsInput,
     LayerExecutionStrategy,
     MultiNodeInput,
     Order,
 )
+
 from toponymy.llm_wrappers import (
     TopicParseResult,
     llm_output_to_result,
@@ -40,6 +40,7 @@ from toponymy.templates import (
     GET_TOPIC_CLUSTER_NAMES_REGEX,
     PROMPT_TEMPLATES,
     SUMMARY_KINDS,
+    SUMMARY_PROMPT_TEMPLATES,
     default_extract_topic_names,
 )
 import numpy as np
@@ -84,22 +85,19 @@ def embed_topic_names(embedding_model, topic_names):
     return dict(zip(nodes, vectors))
 
 
-def summary_kind(node, tree, lowest_detail_level=0.0, highest_detail_level=1.0):
-    detail_levels = np.linspace(
-        lowest_detail_level, highest_detail_level, tree.n_layers
+def summary_kind(relative_height, lowest_detail_level=0.0, highest_detail_level=1.0):
+    level = lowest_detail_level + relative_height * (
+        highest_detail_level - lowest_detail_level
     )
-    summary_level = int(round(detail_levels[node.layer] * (len(SUMMARY_KINDS) - 1)))
-    summary_kind = SUMMARY_KINDS[summary_level]
-    return summary_kind
+    return SUMMARY_KINDS[int(round(level * (len(SUMMARY_KINDS) - 1)))]
 
 
 @dataclass
 class TopicNamerTemplate:
-    object_description: str
-    corpus_description: str
-    tree: AnnotationTree
-    exemplar_start_delimiter: str = ""
-    exemplar_end_delimiter: str = ""
+    object_description: str = "objects"
+    corpus_description: str = "collection of objects"
+    exemplar_start_delimiter: str = '    * "'
+    exemplar_end_delimiter: str = '"\n'
     prompt_template: Dict[str, Any] = field(
         default_factory=lambda: PROMPT_TEMPLATES.copy()
     )
@@ -118,6 +116,7 @@ class TopicNamerTemplate:
         self,
         node,
         *,
+        relative_height,
         major_subtopics=None,
         minor_subtopics=None,
         other_subtopics=None,
@@ -140,8 +139,7 @@ class TopicNamerTemplate:
             object_description=self.object_description,
             corpus_description=self.corpus_description,
             summary_kind=summary_kind(
-                node,
-                self.tree,
+                relative_height,
                 lowest_detail_level=self.lowest_detail_level,
                 highest_detail_level=self.highest_detail_level,
             ),
@@ -175,6 +173,7 @@ class TopicNamerTemplate:
         self,
         group,
         *,
+        relative_height,
         topic_names,
         exemplars,
         keyphrases,
@@ -193,8 +192,7 @@ class TopicNamerTemplate:
             object_description=self.object_description,
             corpus_description=self.corpus_description,
             summary_kind=summary_kind(
-                group[0],
-                self.tree,
+                relative_height,
                 lowest_detail_level=self.lowest_detail_level,
                 highest_detail_level=self.highest_detail_level,
             ),
@@ -231,7 +229,7 @@ class TopicNameAnnotator:
     * where does/should temperature (the llm?) come from?
     """
 
-    inputs = []
+    inputs = ["llm", "embedder", "relative_height"]
     optional_inputs = [
         "exemplars",
         "output_topics",
@@ -240,23 +238,24 @@ class TopicNameAnnotator:
     ]  # use it if it's there. don't if not.
     outputs = ["topic_names", "topic_name_embeddings"]
     input_specs = {
+        "llm": "corpus",
+        "embedder": "corpus",
+        "relative_height": "node",
         "exemplars": "node",
         # The final names of the layers below, even when this annotator writes drafts
         "output_topics": DescendantsInput(source="topic_names"),
         "subtopics": "node",
         "keyphrases": "node",
     }
-    execution_mode: str
+    execution_mode: str = None
     execution_strategy = LayerExecutionStrategy(Order.BOTTOM_UP)
     max_tokens: int | None = None
     temperature: int | None = None
 
-    def __init__(
-        self, llm_namer, topic_name_template, embedding_model, summaries=False
-    ):
-        self.llm_namer = llm_namer
-        self.topic_name_template = topic_name_template
-        self.embedding_model = embedding_model
+    def __init__(self, topic_name_template=None, *, summaries=False):
+        self.topic_name_template = topic_name_template or TopicNamerTemplate(
+            prompt_template=SUMMARY_PROMPT_TEMPLATES if summaries else PROMPT_TEMPLATES
+        )
         # With summaries, the template's replies are (name, summary, explanation)
         # and the prompts show each child's name, summary and explanation
         self.summaries = summaries
@@ -273,12 +272,7 @@ class TopicNameAnnotator:
                     from_output="topic_explanations"
                 ),
             }
-        if isinstance(self.llm_namer, LLMWrapper):
-            self.execution_mode = "sync"
-        elif isinstance(self.llm_namer, AsyncLLMWrapper):
-            self.execution_mode = "async"
-        else:
-            raise TypeError("llm_namer must be an LLMWrapper or AsyncLLMWrapper")
+
         if self.max_tokens is None:
             # A summary reply holds a long analysis before the name
             self.max_tokens = 2048 if summaries else 128
@@ -309,6 +303,7 @@ class TopicNameAnnotator:
         self,
         node,
         *,
+        relative_height,
         exemplars=None,
         output_topics=None,
         subtopics=None,
@@ -352,6 +347,7 @@ class TopicNameAnnotator:
 
         prompt = self.topic_name_template.render(
             node=node,
+            relative_height=relative_height,
             major_subtopics=major_subtopics,
             minor_subtopics=minor_subtopics,
             other_subtopics=other_subtopics,
@@ -371,7 +367,7 @@ class TopicNameAnnotator:
                 return list(output_topics.values())[0]
         return None
 
-    def _outputs(self, node, payload):
+    def _outputs(self, embedder, node, payload):
         # Summary templates parse to (name, summary, explanation)
         if isinstance(payload, tuple):
             topic_name, summary, explanation = payload
@@ -379,7 +375,7 @@ class TopicNameAnnotator:
             topic_name, summary, explanation = payload, "", ""
         if topic_name == "":
             raise ValueError("Failed to generate a valid topic name")
-        embedding = embed_topic_names(self.embedding_model, {node: topic_name})[node]
+        embedding = embed_topic_names(embedder, {node: topic_name})[node]
         outputs = {"topic_names": topic_name, "topic_name_embeddings": embedding}
         if self.summaries:
             outputs["topic_summaries"] = summary
@@ -387,11 +383,11 @@ class TopicNameAnnotator:
         return outputs
 
     @topic_name_retry()
-    def _generate_and_parse(self, prompt):
+    def _generate_and_parse(self, llm, prompt):
         """
         Effectively _generate_topic_name_with_raw_response
         """
-        raw_response = self.llm_namer._call_llm_for_prompt(
+        raw_response = llm._call_llm_for_prompt(
             prompt,
             temperature=self.temperature,
             routine="TopicNameAnnotator.annotate",
@@ -404,11 +400,11 @@ class TopicNameAnnotator:
             raise
 
     @topic_name_retry()
-    async def _agenerate_and_parse(self, prompt):
+    async def _agenerate_and_parse(self, llm, prompt):
         """
         Effectively single version of _generate_topic_names_with_raw_response
         """
-        raw_response = await self.llm_namer._acall_llm_for_prompt(
+        raw_response = await llm._acall_llm_for_prompt(
             prompt,
             temperature=self.temperature,
             routine="TopicNameAnnotator.aannotate",
@@ -424,6 +420,9 @@ class TopicNameAnnotator:
         self,
         node,
         *,
+        llm,
+        embedder,
+        relative_height,
         exemplars=None,
         output_topics=None,
         subtopics=None,
@@ -441,10 +440,11 @@ class TopicNameAnnotator:
             output_topics, output_summaries, output_explanations
         )
         if implied is not None:
-            return self._outputs(node, self._payload(*output_topics.values()))
+            return self._outputs(embedder, node, self._payload(*output_topics.values()))
 
         prompt = self._build_prompt(
             node,
+            relative_height=relative_height,
             exemplars=exemplars,
             output_topics=output_topics,
             subtopics=subtopics,
@@ -452,7 +452,7 @@ class TopicNameAnnotator:
         )
 
         if isinstance(prompt, dict) or not prompt.startswith("[!SKIP!]: "):
-            result = self._generate_and_parse(prompt)
+            result = self._generate_and_parse(llm, prompt)
             if not result.error:
                 topic_name = result.topic_payload
             else:
@@ -460,12 +460,15 @@ class TopicNameAnnotator:
         else:
             topic_name = self._payload(prompt.removeprefix("[!SKIP!]: "))
 
-        return self._outputs(node, topic_name)
+        return self._outputs(embedder, node, topic_name)
 
     async def aannotate(
         self,
         node,
         *,
+        llm,
+        embedder,
+        relative_height,
         exemplars=None,
         output_topics=None,
         subtopics=None,
@@ -483,10 +486,11 @@ class TopicNameAnnotator:
             output_topics, output_summaries, output_explanations
         )
         if implied is not None:
-            return self._outputs(node, self._payload(*output_topics.values()))
+            return self._outputs(embedder, node, self._payload(*output_topics.values()))
 
         prompt = self._build_prompt(
             node,
+            relative_height=relative_height,
             exemplars=exemplars,
             output_topics=output_topics,
             subtopics=subtopics,
@@ -494,7 +498,7 @@ class TopicNameAnnotator:
         )
 
         if isinstance(prompt, dict) or not prompt.startswith("[!SKIP!]: "):
-            result = await self._agenerate_and_parse(prompt)
+            result = await self._agenerate_and_parse(llm, prompt)
             if not result.error:
                 topic_name = result.topic_payload
             else:
@@ -502,7 +506,7 @@ class TopicNameAnnotator:
         else:
             topic_name = self._payload(prompt.removeprefix("[!SKIP!]: "))
 
-        return self._outputs(node, topic_name)
+        return self._outputs(embedder, node, topic_name)
 
 
 class TopicDisambiguationAnnotator:
@@ -520,20 +524,25 @@ class TopicDisambiguationAnnotator:
 
     Parameters
     ----------
-    llm_namer : LLMWrapper or AsyncLLMWrapper
-        The LLM that renames the topics.
     topic_name_template : TopicNamerTemplate
         Renders the prompts and parses the responses.
-    embedding_model : TextEmbedderProtocol
-        Embeds the new names.
     max_topics_per_prompt : int, optional
         Larger groups are split into chunks of this size, by default 12.
     """
 
-    inputs = ("draft_topic_names", "draft_topic_name_embeddings")
+    inputs = (
+        "llm",
+        "embedder",
+        "relative_height",
+        "draft_topic_names",
+        "draft_topic_name_embeddings",
+    )
     optional_inputs = ("exemplars", "keyphrases", "subtopics", "child_topics")
     outputs = ("topic_names", "topic_name_embeddings", "disambiguation_status")
     input_specs = {
+        "llm": "corpus",
+        "embedder": "corpus",
+        "relative_height": "multinode",
         "draft_topic_names": MultiNodeInput(groups="layers"),
         "draft_topic_name_embeddings": "multinode",
         "exemplars": "multinode",
@@ -544,25 +553,16 @@ class TopicDisambiguationAnnotator:
     output_spec = "multinode"
     temperature = 0.4
     max_passes = 2
+    execution_mode: str = None
 
     def __init__(
         self,
-        llm_namer,
         topic_name_template,
-        embedding_model,
         max_topics_per_prompt=12,
     ):
-        if isinstance(llm_namer, LLMWrapper):
-            self.execution_mode = "sync"
-        elif isinstance(llm_namer, AsyncLLMWrapper):
-            self.execution_mode = "async"
-        else:
-            raise TypeError("llm_namer must be an LLMWrapper or AsyncLLMWrapper")
-        self.llm_namer = llm_namer
+
         self.topic_name_template = topic_name_template
-        self.embedding_model = embedding_model
         self.max_topics_per_prompt = max_topics_per_prompt
-        self.max_tokens = getattr(llm_namer, "max_tokens_cluster_names", 1024)
 
     def layers(self, draft_topic_names):
         """One unit per layer, of the topics that have a draft name."""
@@ -593,6 +593,8 @@ class TopicDisambiguationAnnotator:
         self,
         group,
         old_names,
+        *,
+        relative_height,
         exemplars=None,
         keyphrases=None,
         subtopics=None,
@@ -613,6 +615,7 @@ class TopicDisambiguationAnnotator:
 
         return self.topic_name_template.render_disambiguation(
             group,
+            relative_height=relative_height[group[0]],
             topic_names=old_names,
             exemplars=per_node(exemplars),
             keyphrases=per_node(keyphrases),
@@ -630,7 +633,7 @@ class TopicDisambiguationAnnotator:
             requests.append((group, old_names, prompt))
         return requests
 
-    def _finish_pass(self, requests, results, names, vectors, failures):
+    def _finish_pass(self, embedder, requests, results, names, vectors, failures):
         """Apply a pass's results; return whether a name is still shared by more than two topics."""
         renamed = {}
         for (group, old_names, _), result in zip(requests, results):
@@ -642,7 +645,7 @@ class TopicDisambiguationAnnotator:
                 if new != old:
                     renamed[node] = new
         names.update(renamed)
-        vectors.update(embed_topic_names(self.embedding_model, renamed))
+        vectors.update(embed_topic_names(embedder, renamed))
         return bool(requests) and max(Counter(names.values()).values()) > 2
 
     @staticmethod
@@ -674,27 +677,34 @@ class TopicDisambiguationAnnotator:
         )
 
     @topic_name_retry("TopicDisambiguationAnnotator")
-    def _generate_and_parse(self, prompt, old_names):
-        raw_response = self.llm_namer._call_llm_for_prompt(
+    def _generate_and_parse(self, llm, prompt, old_names):
+        raw_response = llm._call_llm_for_prompt(
             prompt,
             temperature=self.temperature,
             routine="TopicDisambiguationAnnotator.annotate",
-            max_tokens=self.max_tokens,
+            max_tokens=getattr(llm, "max_tokens_cluster_names", 1024),
         )
         return self._parse(raw_response, old_names)
 
     @topic_name_retry("TopicDisambiguationAnnotator")
-    async def _agenerate_and_parse(self, prompt, old_names):
-        raw_response = await self.llm_namer._acall_llm_for_prompt(
+    async def _agenerate_and_parse(self, llm, prompt, old_names):
+        raw_response = await llm._acall_llm_for_prompt(
             prompt,
             temperature=self.temperature,
             routine="TopicDisambiguationAnnotator.aannotate",
-            max_tokens=self.max_tokens,
+            max_tokens=getattr(llm, "max_tokens_cluster_names", 1024),
         )
         return self._parse(raw_response, old_names)
 
     def annotate(
-        self, layer, *, draft_topic_names, draft_topic_name_embeddings, **context
+        self,
+        layer,
+        *,
+        llm,
+        embedder,
+        draft_topic_names,
+        draft_topic_name_embeddings,
+        **context,
     ):
         names, vectors, failures = (
             dict(draft_topic_names),
@@ -704,15 +714,24 @@ class TopicDisambiguationAnnotator:
         for _ in range(self.max_passes):
             requests = self._requests(names, vectors, context)
             results = [
-                self._generate_and_parse(prompt, old_names)
+                self._generate_and_parse(llm, prompt, old_names)
                 for _, old_names, prompt in requests
             ]
-            if not self._finish_pass(requests, results, names, vectors, failures):
+            if not self._finish_pass(
+                embedder, requests, results, names, vectors, failures
+            ):
                 break
         return self._outputs(draft_topic_names, names, vectors, failures)
 
     async def aannotate(
-        self, layer, *, draft_topic_names, draft_topic_name_embeddings, **context
+        self,
+        layer,
+        *,
+        llm,
+        embedder,
+        draft_topic_names,
+        draft_topic_name_embeddings,
+        **context,
     ):
         names, vectors, failures = (
             dict(draft_topic_names),
@@ -723,10 +742,12 @@ class TopicDisambiguationAnnotator:
             requests = self._requests(names, vectors, context)
             results = await asyncio.gather(
                 *(
-                    self._agenerate_and_parse(prompt, old_names)
+                    self._agenerate_and_parse(llm, prompt, old_names)
                     for _, old_names, prompt in requests
                 )
             )
-            if not self._finish_pass(requests, results, names, vectors, failures):
+            if not self._finish_pass(
+                embedder, requests, results, names, vectors, failures
+            ):
                 break
         return self._outputs(draft_topic_names, names, vectors, failures)

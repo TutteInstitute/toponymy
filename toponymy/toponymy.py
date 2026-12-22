@@ -147,7 +147,10 @@ def _run_sources(executor, runs):
     handles multi-source orchestration and failure reporting.
     """
     for source, nodes, *wiring in runs:
-        failures = executor.run(source, nodes=nodes, **(wiring[0] if wiring else {}))
+        # Every source runs, even if an earlier one wrote the same entry
+        failures = executor.run(
+            source, nodes=nodes, rerun="all", **(wiring[0] if wiring else {})
+        )
         if failures:
             key, reason = next(iter(failures.items()))
             raise RuntimeError(
@@ -594,6 +597,9 @@ class Toponymy:
         self._sync_layer_runtime_config()
 
         self.store_ = Store.from_clusterer(self, objects, embedding_vectors)
+        # The naming annotators now read their models from the store
+        self.store_.add(CorpusEntry("llm", self.llm_wrapper))
+        self.store_.add(CorpusEntry("embedder", self.embedding_model))
         executor = Executor(self.store_)
 
         # Initialize other data structures
@@ -676,7 +682,6 @@ class Toponymy:
         template = TopicNamerTemplate(
             object_description=self.object_description,
             corpus_description=self.corpus_description,
-            tree=self.store_.tree,
             exemplar_start_delimiter=self.exemplar_delimiters[0],
             exemplar_end_delimiter=self.exemplar_delimiters[1],
             prompt_template=self.prompt_template,
@@ -684,15 +689,11 @@ class Toponymy:
             highest_detail_level=self.highest_detail_level,
         )
         topic_annotator = TopicNameAnnotator(
-            llm_namer=self.llm_wrapper,
             topic_name_template=template,
-            embedding_model=self.embedding_model,
             summaries=summarize,
         )
         if self.disambiguate:
-            disambiguator = TopicDisambiguationAnnotator(
-                self.llm_wrapper, template, self.embedding_model
-            )
+            disambiguator = TopicDisambiguationAnnotator(template)
             draft_outputs = {
                 "topic_names": "draft_topic_names",
                 "topic_name_embeddings": "draft_topic_name_embeddings",

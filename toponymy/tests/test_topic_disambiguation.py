@@ -2,7 +2,13 @@ import numpy as np
 import pytest
 from tenacity import wait_none
 
-from toponymy.annotation import Annotation, Store, AnnotationTree, Executor
+from toponymy.annotation import (
+    Annotation,
+    AnnotationTree,
+    CorpusEntry,
+    Executor,
+    Store,
+)
 from toponymy.clusterers import build_cluster_tree
 from toponymy.tests.helpers.dummy_wrappers import (
     CountingNamer,
@@ -35,6 +41,7 @@ def make_store():
             "draft_topic_name_embeddings",
             "exemplars",
             "keyphrases",
+            "relative_height",
         )
     }
     for node in tree.nodes:
@@ -44,18 +51,21 @@ def make_store():
         ]
         annotations["exemplars"][node] = [f"exemplar of {node}"]
         annotations["keyphrases"][node] = [f"keyphrase of {node}"]
+        annotations["relative_height"][node] = float(node.layer)  # two layers: 0 and 1
     for annotation in annotations.values():
         store.add(annotation)
     return store
 
 
 def make_annotator(namer, store, **kwargs):
+    """An annotator, with the models it reads added to the store."""
+    store.add(CorpusEntry("llm", namer), replace=True)
+    store.add(CorpusEntry("embedder", NameEmbedder()), replace=True)
     template = TopicNamerTemplate(
         object_description="sentences",
         corpus_description="a test corpus",
-        tree=store.tree,
     )
-    return TopicDisambiguationAnnotator(namer, template, NameEmbedder(), **kwargs)
+    return TopicDisambiguationAnnotator(template, **kwargs)
 
 
 def run_on_layer(store, annotator, layer):
@@ -192,15 +202,18 @@ def test_the_prompt_lists_each_topics_final_child_names_and_subtopics():
     ],
 )
 def test_parse_disambiguation_rejects_missing_or_empty_names(response):
-    template = TopicNamerTemplate("sentences", "a test corpus", make_store().tree)
+    template = TopicNamerTemplate("sentences", "a test corpus")
 
     with pytest.raises(ValueError):
         template.parse_disambiguation(response, ["Same", "Same"])
 
 
-def test_rejects_a_namer_that_is_not_an_llm_wrapper():
+def test_rejects_an_llm_that_is_not_an_llm_wrapper():
+    store = make_store()
+    annotator = make_annotator(object(), store)
+
     with pytest.raises(TypeError, match="LLMWrapper"):
-        make_annotator(object(), make_store())
+        Executor(store).run(annotator)
 
 
 class AsyncCountingNamer(DummyAsyncSingleWrapper):
@@ -220,6 +233,6 @@ def test_an_async_namer_renames_clashing_topics():
 
     names, disambiguation = run_on_layer(store, annotator, 0)
 
-    assert annotator.execution_mode == "async"
+    assert Executor(store)._check_execution_mode(annotator) == "async"
     assert len(set(names)) == len(names)
     assert disambiguation == ["renamed"] * 3 + ["unchanged"] * 3
