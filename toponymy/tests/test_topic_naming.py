@@ -8,13 +8,20 @@ import numpy as np
 from tenacity import wait_none
 
 from toponymy import ToponymyClusterer
-from toponymy.annotation import Store, Executor, EntryState
+from toponymy.annotation import (
+    Annotation,
+    CorpusEntry,
+    EntryState,
+    Executor,
+    Store,
+)
 from toponymy.exemplar_texts import DiverseExemplarAnnotator
 from toponymy.llm_wrappers import (
     OllamaNamer,
     TopicParseResult,
     LLMWrapper,
     AsyncLLMWrapper,
+    llm_execution_mode,
 )
 from toponymy.templates import PROMPT_TEMPLATES
 from toponymy.tests.helpers.dummy_wrappers import NameEmbedder
@@ -70,18 +77,30 @@ def test_executor_is_independent(sm_newsgroups_executor_factory):
     assert executor2.store is original_store
 
 
-def make_topic_name_annotator(executor, namer):
-    template = TopicNamerTemplate(
-        object_description="newsgroup posts",
-        corpus_description="a collection of newsgroup posts",
-        tree=executor.tree,
-        prompt_template=PROMPT_TEMPLATES.copy(),
-    )
+def naming_inputs(namer):
+    """What the executor passes to annotate, for tests that call it directly."""
+    return {"llm": namer, "embedder": NameEmbedder(), "relative_height": 0.0}
 
+
+def add_naming_inputs(store, namer):
+    """What the naming annotators read from the store."""
+    store.add(CorpusEntry("llm", namer), replace=True)
+    store.add(CorpusEntry("embedder", NameEmbedder()), replace=True)
+    if "relative_height" not in store:
+        height = Annotation("relative_height", store.tree)
+        for node in store.tree.nodes:
+            height[node] = node.layer / max(store.tree.n_layers - 1, 1)
+        store.add(height)
+
+
+def make_topic_name_annotator(executor, namer):
+    add_naming_inputs(executor.store, namer)
     return TopicNameAnnotator(
-        llm_namer=namer,
-        topic_name_template=template,
-        embedding_model=NameEmbedder(),
+        TopicNamerTemplate(
+            object_description="newsgroup posts",
+            corpus_description="a collection of newsgroup posts",
+            prompt_template=PROMPT_TEMPLATES.copy(),
+        )
     )
 
 
@@ -108,13 +127,13 @@ class TestTopicNamerTemplate:
         template = TopicNamerTemplate(
             object_description="posts",
             corpus_description="newsgroup posts",
-            tree=topic_store.tree,
             exemplar_start_delimiter="<",
             exemplar_end_delimiter=">",
         )
 
         result = template.render(
             node,
+            relative_height=0.0,
             major_subtopics=["major"],
             minor_subtopics=["minor"],
             other_subtopics=["other"],
@@ -145,7 +164,6 @@ class TestTopicNamerTemplate:
         template = TopicNamerTemplate(
             object_description="posts",
             corpus_description="newsgroup posts",
-            tree=topic_store.tree,
             max_num_keyphrases=2,
             max_num_subtopics=3,
             max_num_exemplars=4,
@@ -153,6 +171,7 @@ class TestTopicNamerTemplate:
 
         prompt = template.render(
             topic_store.tree.nodes[0],
+            relative_height=0.0,
             major_subtopics=items("major-subtopic"),
             minor_subtopics=items("minor-subtopic"),
             other_subtopics=items("other-subtopic"),
@@ -195,10 +214,9 @@ class TestTopicNamerTemplate:
         template = TopicNamerTemplate(
             object_description="posts",
             corpus_description="newsgroup posts",
-            tree=topic_store.tree,
         )
 
-        template.render(topic_store.tree.nodes[0])
+        template.render(topic_store.tree.nodes[0], relative_height=0.0)
 
         assert captured["major_subtopics"] == []
         assert captured["minor_subtopics"] == []
@@ -233,11 +251,9 @@ class TestTopicNamerTemplate:
         template = TopicNamerTemplate(
             object_description="posts",
             corpus_description="newsgroup posts",
-            tree=topic_store.tree,
         )
 
-        template.render(node)
-
+        template.render(node, relative_height=0.0)
         assert captured["summary_kind"] == "expected summary kind"
 
     def test_topic_namer_template_parse_delegates_to_parser(
@@ -263,7 +279,6 @@ class TestTopicNamerTemplate:
         template = TopicNamerTemplate(
             object_description="posts",
             corpus_description="newsgroup posts",
-            tree=topic_store.tree,
             prompt_template={
                 "layer": {
                     "get_topic_name_regex": regex,
@@ -298,7 +313,6 @@ class TestTopicNamerTemplate:
         template = TopicNamerTemplate(
             object_description="posts",
             corpus_description="newsgroup posts",
-            tree=topic_store.tree,
         )
 
         template.parse("raw response")
@@ -373,12 +387,8 @@ def topic_namer_template():
 
 
 @pytest.fixture
-def topic_name_annotator(dummy_namer, topic_namer_template):
-    return TopicNameAnnotator(
-        llm_namer=dummy_namer,
-        topic_name_template=topic_namer_template,
-        embedding_model=NameEmbedder(),
-    )
+def topic_name_annotator(topic_namer_template):
+    return TopicNameAnnotator(topic_namer_template)
 
 
 def configure_sync_namer(namer, response='{"topic_name": "science"}'):
@@ -390,30 +400,25 @@ def configure_async_namer(namer, response='{"topic_name": "science"}'):
 
 
 class TestTopicNameAnnotator:
-    def test_topic_name_annotator_sets_execution_mode(
-        self, dummy_namer, topic_namer_template
+    def test_topic_name_annotator_follows_the_mode_of_its_llm(
+        self, topic_store, dummy_namer, topic_namer_template
     ):
-        annotator = TopicNameAnnotator(
-            dummy_namer, topic_namer_template, NameEmbedder()
-        )
+        add_naming_inputs(topic_store, dummy_namer)
+        annotator = TopicNameAnnotator(topic_namer_template)
+        expected = "async" if isinstance(dummy_namer, AsyncLLMWrapper) else "sync"
 
-        expected = (
-            "async"
-            if dummy_namer.__class__.__name__.startswith("DummyAsync")
-            else "sync"
-        )
-
-        assert annotator.execution_mode == expected
+        assert Executor(topic_store)._check_execution_mode(annotator) == expected
+        assert annotator.execution_mode is None
         assert annotator.max_tokens == 128
         assert annotator.temperature == 0.4
 
-    def test_topic_name_annotator_rejects_invalid_namer(topic_namer_template):
+    def test_topic_name_annotator_rejects_invalid_llm(
+        self, topic_store, topic_namer_template
+    ):
+        add_naming_inputs(topic_store, object())
+
         with pytest.raises(TypeError, match="LLMWrapper or AsyncLLMWrapper"):
-            TopicNameAnnotator(
-                llm_namer=object(),
-                topic_name_template=topic_namer_template,
-                embedding_model=NameEmbedder(),
-            )
+            Executor(topic_store).run(TopicNameAnnotator(topic_namer_template))
 
     def test_topic_name_annotator_build_prompt_without_subtopics(
         self, topic_store, topic_name_annotator, topic_namer_template
@@ -422,6 +427,7 @@ class TestTopicNameAnnotator:
 
         prompt = topic_name_annotator._build_prompt(
             node,
+            relative_height=0.0,
             exemplars=["example"],
             keyphrases=["phrase"],
         )
@@ -429,6 +435,7 @@ class TestTopicNameAnnotator:
         assert prompt == "test prompt"
         assert topic_namer_template.render_kwargs == {
             "node": node,
+            "relative_height": 0.0,
             "major_subtopics": [],
             "minor_subtopics": [],
             "other_subtopics": [],
@@ -441,7 +448,7 @@ class TestTopicNameAnnotator:
     ):
         node = topic_store.tree.nodes[0]
 
-        topic_name_annotator._build_prompt(node)
+        topic_name_annotator._build_prompt(node, relative_height=0.0)
 
         assert topic_namer_template.render_kwargs["exemplars"] == []
         assert topic_namer_template.render_kwargs["keyphrases"] == []
@@ -464,6 +471,7 @@ class TestTopicNameAnnotator:
         result = topic_name_annotator.annotate(
             node,
             output_topics=output_topics,
+            **naming_inputs(dummy_namer),
         )
 
         assert result["topic_names"] == "implied topic"
@@ -475,7 +483,7 @@ class TestTopicNameAnnotator:
     def test_topic_name_annotator_sync_calls_namer(
         self, topic_store, topic_name_annotator, dummy_namer, topic_namer_template
     ):
-        if topic_name_annotator.execution_mode != "sync":
+        if llm_execution_mode(dummy_namer) != "sync":
             pytest.skip("sync namer test")
 
         node = topic_store.tree.nodes[0]
@@ -484,6 +492,7 @@ class TestTopicNameAnnotator:
 
         result = topic_name_annotator.annotate(
             node,
+            **naming_inputs(dummy_namer),
             exemplars=["example"],
             keyphrases=["phrase"],
         )
@@ -505,7 +514,7 @@ class TestTopicNameAnnotator:
     async def test_topic_name_annotator_async_calls_namer(
         self, topic_store, topic_name_annotator, dummy_namer, topic_namer_template
     ):
-        if topic_name_annotator.execution_mode != "async":
+        if llm_execution_mode(dummy_namer) != "async":
             pytest.skip("async namer test")
 
         node = topic_store.tree.nodes[0]
@@ -514,6 +523,7 @@ class TestTopicNameAnnotator:
 
         result = await topic_name_annotator.aannotate(
             node,
+            **naming_inputs(dummy_namer),
             exemplars=["example"],
             keyphrases=["phrase"],
         )
@@ -545,6 +555,7 @@ class TestTopicNameAnnotator:
 
         topic_name_annotator._build_prompt(
             node,
+            relative_height=0.0,
             output_topics=descendants,
             subtopics=["other topic"],
         )
@@ -595,6 +606,7 @@ class TestTopicNameAnnotator:
 
         topic_name_annotator._build_prompt(
             node,
+            relative_height=0.0,
             output_topics=descendants,
             subtopics=["other"],
         )
@@ -605,12 +617,12 @@ class TestTopicNameAnnotator:
         assert kwargs["minor_subtopics"] == []
 
     def test_topic_name_annotator_returns_skip_prompt_value(
-        self, topic_store, topic_name_annotator, topic_namer_template
+        self, topic_store, topic_name_annotator, dummy_namer, topic_namer_template
     ):
         node = topic_store.tree.nodes[0]
         topic_namer_template.prompt = "[!SKIP!]: skipped topic"
 
-        result = topic_name_annotator.annotate(node)
+        result = topic_name_annotator.annotate(node, **naming_inputs(dummy_namer))
 
         assert result["topic_names"] == "skipped topic"
         np.testing.assert_array_equal(
@@ -619,8 +631,9 @@ class TestTopicNameAnnotator:
         )
 
     @staticmethod
-    async def annotate_in_mode(annotator, node, **kwargs):
-        if annotator.execution_mode == "async":
+    async def annotate_in_mode(annotator, namer, node, **kwargs):
+        kwargs = {**naming_inputs(namer), **kwargs}
+        if llm_execution_mode(namer) == "async":
             return await annotator.aannotate(node, **kwargs)
         return annotator.annotate(node, **kwargs)
 
@@ -631,11 +644,11 @@ class TestTopicNameAnnotator:
         configure_sync_namer(dummy_namer)
         configure_async_namer(dummy_namer)
         topic_namer_template.parsed_name = ("science", "A summary.", "An analysis.")
-        annotator = TopicNameAnnotator(
-            dummy_namer, topic_namer_template, NameEmbedder(), summaries=True
-        )
+        annotator = TopicNameAnnotator(topic_namer_template, summaries=True)
 
-        result = await self.annotate_in_mode(annotator, topic_store.tree.nodes[0])
+        result = await self.annotate_in_mode(
+            annotator, dummy_namer, topic_store.tree.nodes[0]
+        )
 
         assert result["topic_names"] == "science"
         assert result["topic_summaries"] == "A summary."
@@ -644,7 +657,7 @@ class TestTopicNameAnnotator:
         assert "topic_summaries" not in TopicNameAnnotator.outputs
         call = (
             dummy_namer._acall_llm_for_prompt
-            if annotator.execution_mode == "async"
+            if llm_execution_mode(dummy_namer) == "async"
             else dummy_namer._call_llm_for_prompt
         )
         assert call.call_args.kwargs["max_tokens"] == 2048
@@ -658,7 +671,7 @@ class TestTopicNameAnnotator:
         topic_namer_template.parsed_name = ("science", "A summary.", "An analysis.")
 
         result = await self.annotate_in_mode(
-            topic_name_annotator, topic_store.tree.nodes[0]
+            topic_name_annotator, dummy_namer, topic_store.tree.nodes[0]
         )
 
         assert result["topic_names"] == "science"
@@ -671,15 +684,14 @@ class TestTopicNameAnnotator:
         configure_sync_namer(dummy_namer)
         configure_async_namer(dummy_namer)
         topic_namer_template.parsed_name = ("science", "A summary.", "An analysis.")
-        annotator = TopicNameAnnotator(
-            dummy_namer, topic_namer_template, NameEmbedder(), summaries=True
-        )
+        annotator = TopicNameAnnotator(topic_namer_template, summaries=True)
         tree = topic_store.tree
         node = next(n for n in tree.nodes if n.layer >= 1)
         children = [c for c in tree.nodes if c.layer == node.layer - 1][:2]
 
         await self.annotate_in_mode(
             annotator,
+            dummy_namer,
             node,
             output_topics={child: f"name {i}" for i, child in enumerate(children)},
             output_summaries={children[0]: "summary 0"},
@@ -697,15 +709,14 @@ class TestTopicNameAnnotator:
     ):
         configure_sync_namer(dummy_namer)
         configure_async_namer(dummy_namer)
-        annotator = TopicNameAnnotator(
-            dummy_namer, topic_namer_template, NameEmbedder(), summaries=True
-        )
+        annotator = TopicNameAnnotator(topic_namer_template, summaries=True)
         tree = topic_store.tree
         node = next(n for n in tree.nodes if n.layer >= 1)
         child = next(c for c in tree.nodes if c.layer == node.layer - 1)
 
         result = await self.annotate_in_mode(
             annotator,
+            dummy_namer,
             node,
             output_topics={child: "only child"},
             output_summaries={child: "its summary"},
@@ -747,7 +758,8 @@ class TestTopicNameAnnotator:
 
         dummy_namer._call_llm_for_prompt = Mock(side_effect=echo)
         dummy_namer._acall_llm_for_prompt = AsyncMock(side_effect=echo)
-        annotator = TopicNameAnnotator(dummy_namer, EchoTemplate(), NameEmbedder())
+        add_naming_inputs(topic_store, dummy_namer)
+        annotator = TopicNameAnnotator(EchoTemplate())
         layer_0 = topic_store.tree.layer(0)
 
         failures = Executor(topic_store).run(
@@ -770,11 +782,13 @@ class TestTopicNameAnnotator:
     def test_topic_name_annotator_raises_on_empty_topic_name(
         self, topic_store, topic_name_annotator, dummy_namer
     ):
-        if topic_name_annotator.execution_mode == "sync":
+        if llm_execution_mode(dummy_namer) == "sync":
             configure_sync_namer(dummy_namer)
             topic_name_annotator.topic_name_template.parsed_name = ""
             with pytest.raises(ValueError, match="Failed to generate"):
-                topic_name_annotator.annotate(topic_store.tree.nodes[0])
+                topic_name_annotator.annotate(
+                    topic_store.tree.nodes[0], **naming_inputs(dummy_namer)
+                )
         else:
             pytest.skip("sync namer test")
 
@@ -782,11 +796,13 @@ class TestTopicNameAnnotator:
     async def test_topic_name_annotator_async_raises_on_empty_topic_name(
         self, topic_store, topic_name_annotator, dummy_namer
     ):
-        if topic_name_annotator.execution_mode == "async":
+        if llm_execution_mode(dummy_namer) == "async":
             configure_async_namer(dummy_namer)
             topic_name_annotator.topic_name_template.parsed_name = ""
             with pytest.raises(ValueError, match="Failed to generate"):
-                await topic_name_annotator.aannotate(topic_store.tree.nodes[0])
+                await topic_name_annotator.aannotate(
+                    topic_store.tree.nodes[0], **naming_inputs(dummy_namer)
+                )
         else:
             pytest.skip("async namer test")
 
@@ -805,7 +821,7 @@ class TestTopicNameAnnotator:
         )
 
         with pytest.warns(UserWarning, match="All retries exhausted"):
-            result = method("test prompt")
+            result = method(dummy_namer, "test prompt")
 
         assert dummy_namer._call_llm_for_prompt.call_count == 3
         assert topic_name_annotator.topic_name_template.parse.call_count == 3
@@ -830,7 +846,7 @@ class TestTopicNameAnnotator:
         )
 
         with pytest.warns(UserWarning, match="All retries exhausted"):
-            result = await method("test prompt")
+            result = await method(dummy_namer, "test prompt")
 
         assert dummy_namer._acall_llm_for_prompt.await_count == 3
         assert topic_name_annotator.topic_name_template.parse.call_count == 3

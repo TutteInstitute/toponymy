@@ -71,6 +71,14 @@ DEFAULT_CONNECTIVITY_PROMPT = (
 )
 
 
+def llm_execution_mode(llm):
+    if isinstance(llm, LLMWrapper):
+        return "sync"
+    if isinstance(llm, AsyncLLMWrapper):
+        return "async"
+    raise TypeError("the llm must be an LLMWrapper or AsyncLLMWrapper")
+
+
 @dataclass
 class CallResult(Generic[T]):
     value: Optional[T] = None
