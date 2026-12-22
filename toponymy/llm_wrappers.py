@@ -1740,7 +1740,7 @@ try:
             ANTHROPIC_API_KEY).
 
         model: str, optional
-            The LiteLLM model string, e.g. "openai/gpt-4o-mini",
+            The LiteLLM model string, e.g. "openai/gpt-5.4-nano",
             "anthropic/claude-haiku-4-5-20251001", etc.
 
         api_base: str, optional
@@ -1814,7 +1814,7 @@ try:
         def __init__(
             self,
             api_key: str = None,
-            model: str = "openai/gpt-4o-mini",
+            model: str = "openai/gpt-5.4-nano",
             api_base: str = None,
             llm_specific_instructions=None,
             use_json_object: bool = None,
@@ -2058,7 +2058,7 @@ try:
             ANTHROPIC_API_KEY).
 
         model: str
-            The model to use in LiteLLM format, e.g. "openai/gpt-4o-mini",
+            The model to use in LiteLLM format, e.g. "openai/gpt-5.4-nano",
             "anthropic/claude-3-haiku-20240307", "together_ai/mistralai/Mixtral-8x7B-v0.1".
             See https://docs.litellm.ai/docs/providers for the full list.
 
@@ -2135,7 +2135,7 @@ try:
         def __init__(
             self,
             api_key: str = None,
-            model: str = "openai/gpt-4o-mini",
+            model: str = "openai/gpt-5.4-nano",
             api_base: str = None,
             llm_specific_instructions: str = None,
             max_concurrent_requests: int = 10,
@@ -4209,7 +4209,7 @@ def NotebookOpenAINamerMock(*args, **kwargs):
 
 @notebook_test_replacement(NotebookOpenAINamerMock)
 def OpenAINamer(
-    model: str = "openai/gpt-4o-mini",
+    model: str = "openai/gpt-5.4-nano",
     api_key: str | None = None,
     api_base: str | None = None,
     llm_specific_instructions: str | None = None,
@@ -4230,10 +4230,10 @@ def OpenAINamer(
     Parameters
     ----------
     model : str, optional
-        OpenAI model to use. Default is "gpt-4o-mini", a good balance of
+        OpenAI model to use. Default is "gpt-5.4-nano", a good balance of
         quality and cost for topic naming. You can use more advanced models, but they have diminishing returns
-        for this task, and are more expensive. Must be in LiteLLM format ("openai/gpt-4o-mini")
-        or bare OpenAI format ("gpt-4o-mini") — both are accepted.
+        for this task, and are more expensive. Must be in LiteLLM format ("openai/gpt-5.4-nano")
+        or bare OpenAI format ("gpt-5.4-nano") — both are accepted.
     api_key : str, optional
         OpenAI API key. Falls back to the OPENAI_API_KEY environment variable.
     api_base : str, optional
@@ -4327,7 +4327,7 @@ def OpenAINamer(
 
 
 def AsyncOpenAINamer(
-    model: str = "openai/gpt-4o-mini",
+    model: str = "openai/gpt-5.4-nano",
     api_key: str | None = None,
     api_base: str | None = None,
     llm_specific_instructions: str | None = None,
@@ -4349,10 +4349,10 @@ def AsyncOpenAINamer(
     Parameters
     ----------
     model : str, optional
-        OpenAI model to use. Default is "gpt-4o-mini", a good balance of
+        OpenAI model to use. Default is "gpt-5.4-nano", a good balance of
         quality and cost for topic naming. You can use more advanced models, but they have diminishing returns
-        for this task, and are more expensive. Must be in LiteLLM format ("openai/gpt-4o-mini")
-        or bare OpenAI format ("gpt-4o-mini") — both are accepted.
+        for this task, and are more expensive. Must be in LiteLLM format ("openai/gpt-5.4-nano")
+        or bare OpenAI format ("gpt-5.4-nano") — both are accepted.
     api_key : str, optional
         OpenAI API key. Falls back to the OPENAI_API_KEY environment variable.
     api_base : str, optional

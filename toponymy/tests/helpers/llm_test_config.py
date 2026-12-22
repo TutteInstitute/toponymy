@@ -106,7 +106,7 @@ LITELLM_PROVIDER_CASES = [
     pytest.param(
         {
             "provider_name": "OpenAI",
-            "model": "openai/gpt-4o-mini",
+            "model": "openai/gpt-5.4-nano",
             "api_key_env": "OPENAI_API_KEY",
         },
         id="openai",

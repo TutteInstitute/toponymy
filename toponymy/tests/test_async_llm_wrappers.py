@@ -229,7 +229,7 @@ async def test_openai_connectivity_async_system_canary():
 def test_async_openai_namer_default():
     namer = AsyncOpenAINamer(api_key="dummy")
 
-    assert namer.model == "openai/gpt-4o-mini"
+    assert namer.model == "openai/gpt-5.4-nano"
     assert namer.use_json_object is True
     assert namer.disable_system_prompts is False
 
