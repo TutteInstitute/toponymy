@@ -1277,6 +1277,66 @@ class Store(Mapping[str, Any]):
         self.add(entry, replace=replace)
         return entry
 
+    def add_clusterer(
+        self,
+        name: str,
+        clusterer: Any,
+        description: str | None = None,
+        *,
+        replace: bool = False,
+        on_mismatch: str = "raise",
+    ) -> Any:
+        """Add a clusterer as a ``ClustererEntry``, with the fingerprint of this tree.
+
+        The entry records the clusterer's recipe, if it has one, facts about it that
+        are safe to save, and a fingerprint of the store's tree, with the members of
+        each node if the store has ``cluster_object_indices``. If the store already
+        holds an empty clusterer of this name, one left by a load, the clusterer is
+        checked against what the entry saved and bound to it instead;
+        ``on_mismatch`` applies to that check. See ``ClustererEntry.bind``.
+
+        Returns
+        -------
+        ClustererEntry
+            The entry now in the store.
+
+        Raises
+        ------
+        ClustererMismatchError
+            If the clusterer does not match the saved entry and ``on_mismatch`` is
+            "raise".
+        ValueError
+            If the name is taken without ``replace`` or collides with an attribute
+            of the store.
+        """
+        from toponymy.clusterer_entry import ClustererEntry
+        from toponymy.tree_fingerprint import tree_fingerprint
+
+        current = self._entries.get(name)
+        if (
+            isinstance(current, ClustererEntry)
+            and current.state is EntryState.EMPTY
+            and not replace
+        ):
+            current.bind(clusterer, on_mismatch=on_mismatch)
+            if description is not None:
+                current.description = description
+            return current
+
+        self._check_addable(name, replace=replace)
+        members = self._entries.get("cluster_object_indices")
+        member_indices = members.computed() if isinstance(members, Annotation) else None
+        if member_indices is not None and len(member_indices) != len(self.tree):
+            member_indices = None
+        entry = ClustererEntry(
+            name,
+            clusterer,
+            description=description,
+            fingerprint=tree_fingerprint(self.tree, member_indices),
+        )
+        self.add(entry, replace=replace)
+        return entry
+
     def _annotation_items(self) -> Iterator[tuple[str, BaseAnnotation[Any]]]:
         return (
             (name, entry)

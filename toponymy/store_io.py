@@ -4,14 +4,18 @@
 
 - ``store.json``: the tree, then each saved entry with its kind, name and states, and
   the values that are plain JSON. An embedder entry saves what ``EmbedderEntry.to_dict``
-  gives (its signature, metadata and recipe), and never the model;
+  gives (its signature, metadata and recipe), and never the model; a clusterer entry
+  saves its recipe and the fingerprint of the tree, and never the clusterer;
 - ``arrays.npz``: the numpy values, one stacked array per annotation when its nodes'
   arrays agree in dtype and shape, and one array per node otherwise.
 
 Nothing is pickled, so loading a store cannot run code. Loading an embedder entry only
 restores what it remembers; it makes no model. The entry comes back empty, and
 ``Store.add_embedder`` or ``EmbedderEntry.rebuild`` binds a model to it, checking the
-model against the saved signature.
+model against the saved signature. A clusterer entry comes back empty too, and
+``Store.add_clusterer`` binds a clusterer to it, checking its settings and its tree.
+Loading checks the loaded tree against each clusterer entry's fingerprint, so a store
+whose tree and annotations do not belong together is refused.
 
 What is left out, and reported in the result:
 
@@ -47,6 +51,7 @@ from toponymy.annotation import (
     NodeId,
     Store,
 )
+from toponymy.clusterer_entry import ClustererEntry, ClustererMismatchError
 from toponymy.embedder_entry import EmbedderEntry
 
 FORMAT_VERSION = 1
@@ -293,6 +298,8 @@ def save_store(
         entry = store[name]
         if isinstance(entry, EmbedderEntry):
             records.append({"kind": "embedder", **entry.to_dict()})
+        elif isinstance(entry, ClustererEntry):
+            records.append({"kind": "clusterer", **entry.to_dict()})
         elif isinstance(entry, IndexedAnnotation):
             skipped.append(name)
             continue
@@ -377,6 +384,8 @@ def load_store(path: str | Path) -> Store:
                 store.add(_decode_annotation(record, tree, arrays))
             elif kind == "embedder":
                 store.add(EmbedderEntry.from_dict(record))
+            elif kind == "clusterer":
+                store.add(ClustererEntry.from_dict(record))
             elif kind == "corpus":
                 store.add(_decode_corpus_entry(record))
             else:
@@ -384,4 +393,22 @@ def load_store(path: str | Path) -> Store:
                     f"entry {record.get('name')!r} has kind {kind!r}, which this "
                     "version cannot read"
                 )
+    _check_clusterer_trees(store)
     return store
+
+
+def _check_clusterer_trees(store: Store) -> None:
+    """Check the loaded tree against the fingerprint each clusterer entry saved."""
+    members = store.get("cluster_object_indices")
+    member_indices = members.computed() if isinstance(members, Annotation) else None
+    if member_indices is not None and len(member_indices) != len(store.tree):
+        member_indices = None
+    for name in store:
+        entry = store[name]
+        if isinstance(entry, ClustererEntry):
+            try:
+                entry.check(store.tree, member_indices)
+            except ClustererMismatchError as error:
+                raise StoreFormatError(
+                    f"the saved store is damaged or was edited: {error}"
+                ) from None
