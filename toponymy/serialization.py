@@ -11,6 +11,7 @@ import scipy.sparse as sp
 import pandas as pd
 import numpy as np
 import shutil
+from sklearn.exceptions import NotFittedError
 
 from toponymy.topic_tree import TopicTree
 
@@ -113,39 +114,57 @@ class TopicModel:
 
     @classmethod
     def from_toponymy(cls, toponymy, document_df=None):
+        store = getattr(toponymy, "store_", None)
+        if store is None:
+            raise NotFittedError(
+                "the Toponymy model has no annotation store; fit it before making "
+                "a TopicModel from it"
+            )
+        tree = store.tree
+        n_samples = toponymy.embedding_vectors_.shape[0]
+
+        def computed(name, nodes):
+            return dict(store[name].computed(nodes)) if name in store else {}
+
         cluster_layers = []
-        for layer_idx, layer in enumerate(toponymy.cluster_layers_):
-            labels = layer.cluster_labels
-            unique_labels = np.unique(labels)
-            n_clusters = int((unique_labels[unique_labels >= 0]).max()) + 1
-
-            matrix = np.zeros((len(labels), n_clusters), dtype=np.uint8)
-            for doc_idx, label in enumerate(labels):
-                if label >= 0:  # skip noise points (label == -1)
-                    matrix[doc_idx, label] = 255
-
-            cluster_layers.append(sp.csr_matrix(matrix))
-
-        # --- Topic metadata ---
         rows = []
-        for layer_idx, layer in enumerate(toponymy.cluster_layers_):
-            unique_labels = np.unique(layer.cluster_labels)
-            for cluster in unique_labels[unique_labels >= 0]:
+        for layer_idx, layer_id in enumerate(tree.layer_ids):
+            nodes = tuple(tree.layer(layer_id))
+            members = computed("cluster_object_indices", nodes)
+            names = computed("topic_names", nodes)
+            keyphrases = computed("keyphrases", nodes)
+
+            # Nodes of a layer are numbered 0..n-1, and an object in no node (noise)
+            # is a row of zeros. The matrix is built sparse, as it can be large.
+            documents, clusters = [], []
+            for node in nodes:
+                indices = np.asarray(members.get(node, ()), dtype=int)
+                documents.append(indices)
+                clusters.append(np.full(len(indices), node.cluster, dtype=int))
                 rows.append(
                     {
-                        "uid": topic_uid((layer_idx, int(cluster))),
+                        "uid": topic_uid((layer_idx, node.cluster)),
                         "layer": layer_idx,
-                        "cluster": cluster,
-                        "name": toponymy.topic_names_[layer_idx][cluster],
-                        "size": toponymy.topic_sizes_[layer_idx][cluster],
-                        "keyphrases": toponymy.cluster_layers_[layer_idx].keyphrases[
-                            cluster
-                        ],
+                        "cluster": node.cluster,
+                        "name": names.get(node),
+                        "size": len(indices),
+                        "keyphrases": keyphrases.get(node),
                     }
                 )
+            documents, clusters = np.concatenate(documents), np.concatenate(clusters)
+            cluster_layers.append(
+                sp.csr_matrix(
+                    (
+                        np.full(len(documents), 255, dtype=np.uint8),
+                        (documents, clusters),
+                    ),
+                    shape=(n_samples, len(nodes)),
+                    dtype=np.uint8,
+                )
+            )
+
         topic_df = pd.DataFrame(rows)
         if document_df is None:
-            n_samples = toponymy.embedding_vectors_.shape[0]
             document_df = pd.DataFrame({"item_num": range(n_samples)})
 
         return cls(

@@ -331,6 +331,11 @@ class AnnotationTree:
         )
 
     @property
+    def root(self) -> NodeId:
+        """The catch-all node above the top layer; it is not a cluster or in a layer."""
+        return self._root
+
+    @property
     def n_layers(self) -> int:
         return len(self._layer_ids)
 
@@ -1269,6 +1274,111 @@ class Store(Mapping[str, Any]):
         # Fail before the model is embedded if the name can't be used
         self._check_addable(name, replace=replace)
         entry = EmbedderEntry(name, model, description=description)
+        self.add(entry, replace=replace)
+        return entry
+
+    def add_clusterer(
+        self,
+        name: str,
+        clusterer: Any,
+        description: str | None = None,
+        *,
+        replace: bool = False,
+        on_mismatch: str = "raise",
+    ) -> Any:
+        """Add a clusterer as a ``ClustererEntry``, with the fingerprint of this tree.
+
+        The entry records the clusterer's recipe, if it has one, facts about it that
+        are safe to save, and a fingerprint of the store's tree, with the members of
+        each node if the store has ``cluster_object_indices``. If the store already
+        holds an empty clusterer of this name, one left by a load, the clusterer is
+        checked against what the entry saved and bound to it instead;
+        ``on_mismatch`` applies to that check. See ``ClustererEntry.bind``.
+
+        Returns
+        -------
+        ClustererEntry
+            The entry now in the store.
+
+        Raises
+        ------
+        ClustererMismatchError
+            If the clusterer does not match the saved entry and ``on_mismatch`` is
+            "raise".
+        ValueError
+            If the name is taken without ``replace`` or collides with an attribute
+            of the store.
+        """
+        from toponymy.clusterer_entry import ClustererEntry
+        from toponymy.tree_fingerprint import tree_fingerprint
+
+        current = self._entries.get(name)
+        if (
+            isinstance(current, ClustererEntry)
+            and current.state is EntryState.EMPTY
+            and not replace
+        ):
+            current.bind(clusterer, on_mismatch=on_mismatch)
+            if description is not None:
+                current.description = description
+            return current
+
+        self._check_addable(name, replace=replace)
+        members = self._entries.get("cluster_object_indices")
+        member_indices = members.computed() if isinstance(members, Annotation) else None
+        if member_indices is not None and len(member_indices) != len(self.tree):
+            member_indices = None
+        entry = ClustererEntry(
+            name,
+            clusterer,
+            description=description,
+            fingerprint=tree_fingerprint(self.tree, member_indices),
+        )
+        self.add(entry, replace=replace)
+        return entry
+
+    def add_llm(
+        self,
+        name: str,
+        llm: Any,
+        description: str | None = None,
+        *,
+        replace: bool = False,
+    ) -> Any:
+        """Add an LLM wrapper as an ``LLMEntry``.
+
+        The entry records the wrapper's recipe, if it has one, facts about it that are
+        safe to save, and the description. It never holds an API key. If the store
+        already holds an empty LLM of this name, one left by a load, the wrapper is
+        bound to it instead. A wrapper that differs from the saved one is bound anyway,
+        with an ``LLMChangedWarning``; see ``LLMEntry.bind``.
+
+        Returns
+        -------
+        LLMEntry
+            The entry now in the store.
+
+        Raises
+        ------
+        ValueError
+            If the name is taken without ``replace`` or collides with an attribute
+            of the store.
+        """
+        from toponymy.llm_entry import LLMEntry
+
+        current = self._entries.get(name)
+        if (
+            isinstance(current, LLMEntry)
+            and current.state is EntryState.EMPTY
+            and not replace
+        ):
+            current._bind(llm)
+            if description is not None:
+                current.description = description
+            return current
+
+        self._check_addable(name, replace=replace)
+        entry = LLMEntry(name, llm, description=description)
         self.add(entry, replace=replace)
         return entry
 

@@ -3,8 +3,9 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 import pytest
-
+from sklearn.exceptions import NotFittedError
 from toponymy import TopicModel, Toponymy, ToponymyClusterer, KeyphraseBuilder
+from toponymy.annotation import Annotation, NodeId, Store
 from toponymy.serialization import topic_uid
 from toponymy.topic_tree import TopicTree
 
@@ -160,6 +161,16 @@ def fitted_toponymy_newsgroups():
 
     toponymy.topic_names_ = topic_names
     toponymy.topic_sizes_ = topic_sizes
+    toponymy.store_ = Store.from_clusterer(toponymy)
+    for name, values in (
+        ("topic_names", topic_names),
+        ("keyphrases", [layer.keyphrases for layer in toponymy.cluster_layers_]),
+    ):
+        annotation = Annotation(name, toponymy.store_.tree)
+        for layer_id, layer_values in enumerate(values):
+            for cluster, value in enumerate(layer_values):
+                annotation[NodeId(layer_id, cluster)] = value
+        toponymy.store_.add(annotation)
 
     return toponymy, metadata
 
@@ -380,3 +391,107 @@ def test_topic_sizes_fallback_without_size_column():
     assert (
         sizes == expected_sizes
     ), "topic_sizes should be computed from cluster_layers as fallback"
+
+
+def _legacy_topic_model(layers, names, sizes, keyphrases, embedding_vectors, tree):
+    """What TopicModel.from_toponymy made from the cluster layers, kept to compare."""
+    cluster_layers = []
+    for labels in layers:
+        n_clusters = int(labels.max()) + 1
+        matrix = np.zeros((len(labels), n_clusters), dtype=np.uint8)
+        for doc_idx, label in enumerate(labels):
+            if label >= 0:
+                matrix[doc_idx, label] = 255
+        cluster_layers.append(sp.csr_matrix(matrix))
+    rows = [
+        {
+            "uid": topic_uid((layer_idx, cluster)),
+            "layer": layer_idx,
+            "cluster": cluster,
+            "name": names[layer_idx][cluster],
+            "size": sizes[layer_idx][cluster],
+            "keyphrases": keyphrases[layer_idx][cluster],
+        }
+        for layer_idx, labels in enumerate(layers)
+        for cluster in range(int(labels.max()) + 1)
+    ]
+    return pd.DataFrame(rows), cluster_layers
+
+
+def _fitted_stand_in(with_noise=True):
+    from types import SimpleNamespace
+
+    from toponymy.clusterers import build_cluster_tree
+
+    fine = np.array([0, 0, 1, 1, 2, 2, 3, 3, -1, 4])
+    if not with_noise:
+        fine = np.where(fine < 0, 4, fine)
+    layers = [fine, np.where(fine >= 0, fine // 2, -1)]
+    clusterer = SimpleNamespace(
+        cluster_layers_=[SimpleNamespace(cluster_labels=labels) for labels in layers],
+        cluster_tree_=build_cluster_tree(layers),
+    )
+    store = Store.from_clusterer(clusterer)
+    names = [
+        [f"topic {layer},{c}" for c in range(int(labels.max()) + 1)]
+        for layer, labels in enumerate(layers)
+    ]
+    keyphrases = [
+        [[f"phrase {layer},{c}", "shared"] for c in range(int(labels.max()) + 1)]
+        for layer, labels in enumerate(layers)
+    ]
+    for name, values in (("topic_names", names), ("keyphrases", keyphrases)):
+        annotation = Annotation(name, store.tree)
+        for layer_id, layer_values in enumerate(values):
+            for cluster, value in enumerate(layer_values):
+                annotation[NodeId(layer_id, cluster)] = value
+        store.add(annotation)
+    toponymy = SimpleNamespace(
+        store_=store,
+        cluster_tree_=clusterer.cluster_tree_,
+        embedding_vectors_=np.zeros((len(fine), 4), dtype=np.float32),
+        clusterable_vectors_=np.zeros((len(fine), 2), dtype=np.float32),
+    )
+    sizes = [
+        [int((labels == c).sum()) for c in range(int(labels.max()) + 1)]
+        for labels in layers
+    ]
+    return toponymy, layers, names, sizes, keyphrases
+
+
+@pytest.mark.parametrize("with_noise", [True, False])
+def test_from_toponymy_reads_the_store_and_matches_what_the_layers_gave(with_noise):
+    toponymy, layers, names, sizes, keyphrases = _fitted_stand_in(with_noise)
+
+    model = TopicModel.from_toponymy(toponymy)
+    expected_df, expected_layers = _legacy_topic_model(
+        layers, names, sizes, keyphrases, toponymy.embedding_vectors_, None
+    )
+
+    assert model.topic_df["uid"].tolist() == expected_df["uid"].tolist()
+    assert model.topic_df["name"].tolist() == expected_df["name"].tolist()
+    assert model.topic_df["size"].tolist() == expected_df["size"].tolist()
+    assert [list(k) for k in model.topic_df["keyphrases"]] == [
+        list(k) for k in expected_df["keyphrases"]
+    ]
+    for got, expected in zip(model.cluster_layers, expected_layers):
+        assert (got != expected).nnz == 0
+    assert model.topic_sizes == sizes
+    assert model.topic_names == names
+    assert model.cluster_tree == toponymy.cluster_tree_
+
+
+def test_from_toponymy_leaves_a_topic_without_a_name_unnamed():
+    toponymy, *_ = _fitted_stand_in()
+    toponymy.store_.topic_names.reset(NodeId(0, 1))
+
+    model = TopicModel.from_toponymy(toponymy)
+
+    assert model.topic_df.loc[1, "name"] is None
+
+
+def test_from_toponymy_needs_a_fitted_model():
+    from types import SimpleNamespace
+
+    with pytest.raises(NotFittedError, match="annotation store"):
+        TopicModel.from_toponymy(SimpleNamespace(embedding_vectors_=np.zeros((3, 2))))
