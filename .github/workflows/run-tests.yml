@@ -82,7 +82,33 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       changed-notebooks: ${{ steps.notebooks.outputs.changed-notebooks }}
+      test-matrix: ${{ steps.matrix.outputs.test-matrix }}
     steps:
+    # PRs run one macOS job, because GitHub can be slow to hand out macOS runners and
+    # jobs that never get one fail the run. Manual and release runs keep every version.
+    - name: Select test matrix
+      id: matrix
+      env:
+        PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
+      run: |
+        python3 - <<'PY'
+        import json
+        import os
+
+        macos_versions = ("3.13",) if os.environ["PULL_REQUEST"] == "true" else (
+            "3.11", "3.12", "3.13", "3.14", "3.15"
+        )
+        include = [
+            {"image-name": image, "python-version": version}
+            for image in ("ubuntu-latest", "windows-latest", "macos-latest", "ubuntu-26.04-arm")
+            for version in ("3.11", "3.12", "3.13", "3.14", "3.15")
+            if image != "macos-latest" or version in macos_versions
+        ]
+        matrix = json.dumps({"include": include})
+        print(f"Test matrix: {matrix}")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"test-matrix={matrix}\n")
+        PY
     - name: Checkout PR history
       if: github.event_name == 'pull_request'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,9 +148,7 @@ jobs:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || inputs.run-platform-tests
     strategy:
       fail-fast: false
-      matrix:
-        image-name: [ubuntu-latest, windows-latest, macos-latest, ubuntu-26.04-arm]
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+      matrix: ${{ fromJSON(needs.PrepareTests.outputs.test-matrix) }}
     uses: ./.github/workflows/test-job.yml
     with:
       image-name: ${{ matrix.image-name }}
