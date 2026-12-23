@@ -331,6 +331,11 @@ class AnnotationTree:
         )
 
     @property
+    def root(self) -> NodeId:
+        """The catch-all node above the top layer; it is not a cluster or in a layer."""
+        return self._root
+
+    @property
     def n_layers(self) -> int:
         return len(self._layer_ids)
 
