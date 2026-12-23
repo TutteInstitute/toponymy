@@ -14,6 +14,11 @@ import warnings
 from typing import Any, Dict, Optional
 
 from toponymy.annotation import CorpusEntry, EntryState
+from toponymy.embedder_recipe import (
+    EmbedderRecipe,
+    EmbedderRecipeError,
+    recipe_for,
+)
 from toponymy.embedder_signature import (
     DEFAULT_THRESHOLD,
     EmbedderMismatchError,
@@ -88,16 +93,18 @@ def extract_embedder_metadata(model: Any) -> Dict[str, str]:
 
 
 class EmbedderEntry(CorpusEntry):
-    """A named embedder, with its signature, metadata and a description.
+    """A named embedder, with its signature, metadata, recipe and a description.
 
     The value is the model itself, so an annotator that reads this entry gets
     something it can call ``encode`` on, and the entry passes ``encode`` through
     for callers that hold the entry instead.
 
-    A new entry made with a model records that model's signature. An entry made
-    without one, which is what loading gives, is empty and keeps the signature it
-    was saved with. ``bind`` checks a model against that signature before it
-    becomes the value, and so does ``write``.
+    A new entry made with a model records that model's signature and, if the model
+    can say how to make it again, its recipe (see ``embedder_recipe``). An entry
+    made without one, which is what loading gives, is empty and keeps the signature
+    and recipe it was saved with. ``bind`` checks a model against that signature
+    before it becomes the value, and so does ``write``. ``rebuild`` makes the model
+    from the recipe and binds it.
 
     Parameters
     ----------
@@ -112,6 +119,9 @@ class EmbedderEntry(CorpusEntry):
     metadata : dict of str to str, optional
         The saved metadata of an entry that is being restored. If a model is given
         and this is not, it is taken from the model.
+    recipe : EmbedderRecipe, optional
+        How to make the model again. If a model is given and this is not, it is
+        taken from the model, and is None if the model has none.
     """
 
     # TODO: change this to kind = "model" once the executor changes of #273 are in. The
@@ -129,15 +139,59 @@ class EmbedderEntry(CorpusEntry):
         description: Optional[str] = None,
         signature: Optional[EmbedderSignature] = None,
         metadata: Optional[Dict[str, str]] = None,
+        recipe: Optional[EmbedderRecipe] = None,
     ) -> None:
         super().__init__(name)
         self.description = description
         self._signature = signature
         self.metadata: Dict[str, str] = dict(metadata) if metadata is not None else {}
+        self.recipe = recipe
         if model is not None:
             if metadata is None:
                 self.metadata = extract_embedder_metadata(model)
+            if recipe is None:
+                self.recipe = recipe_for(model)
             self.bind(model)
+
+    @property
+    def recipe(self) -> Optional[EmbedderRecipe]:
+        """How to make the model again, None if that is not known."""
+        return self._recipe
+
+    @recipe.setter
+    def recipe(self, value: Optional[EmbedderRecipe]) -> None:
+        if value is not None and not isinstance(value, EmbedderRecipe):
+            raise TypeError(f"recipe must be an EmbedderRecipe, got {type(value)}")
+        self._recipe = value
+
+    def rebuild(
+        self,
+        *,
+        threshold: float = DEFAULT_THRESHOLD,
+        on_mismatch: str = "raise",
+    ) -> Optional[SignatureComparison]:
+        """Make the model from the recipe and bind it, checking the signature.
+
+        Credentials are never in a recipe, so a model that needs one finds it in
+        the environment or a dotenv file, as it would anywhere else. See ``bind``
+        for ``threshold``, ``on_mismatch`` and what is returned.
+
+        Raises
+        ------
+        EmbedderRecipeError
+            If the entry has no recipe, or its kind is not registered.
+        EmbedderMismatchError
+            If the rebuilt model does not match the signature and ``on_mismatch``
+            is "raise".
+        """
+        if self._recipe is None:
+            raise EmbedderRecipeError(
+                f"embedder {self.name!r} has no recipe to rebuild from; "
+                "bind a model with Store.add_embedder or EmbedderEntry.bind"
+            )
+        return self.bind(
+            self._recipe.build(), threshold=threshold, on_mismatch=on_mismatch
+        )
 
     @property
     def signature(self) -> Optional[EmbedderSignature]:
@@ -208,6 +262,7 @@ class EmbedderEntry(CorpusEntry):
             "name": self.name,
             "description": self.description,
             "metadata": dict(self.metadata),
+            "recipe": None if self._recipe is None else self._recipe.to_dict(),
             "signature": None if self._signature is None else self._signature.to_dict(),
         }
 
@@ -215,6 +270,7 @@ class EmbedderEntry(CorpusEntry):
     def from_dict(cls, data: Dict[str, Any]) -> "EmbedderEntry":
         """An empty entry that remembers what ``to_dict`` saved."""
         signature = data.get("signature")
+        recipe = data.get("recipe")
         return cls(
             data["name"],
             description=data.get("description"),
@@ -222,6 +278,7 @@ class EmbedderEntry(CorpusEntry):
                 None if signature is None else EmbedderSignature.from_dict(signature)
             ),
             metadata=data.get("metadata") or {},
+            recipe=None if recipe is None else EmbedderRecipe.from_dict(recipe),
         )
 
     def __repr__(self) -> str:
