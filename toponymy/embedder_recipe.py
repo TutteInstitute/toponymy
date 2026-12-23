@@ -17,113 +17,20 @@ needs it back has to be given the model.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Mapping, Optional
 
-SENTENCE_TRANSFORMERS = "sentence-transformers"
+from toponymy.recipe_secrets import check_for_secrets
 
-_SECRET_SEGMENTS = frozenset(
-    {
-        "key",
-        "keys",
-        "apikey",
-        "token",
-        "secret",
-        "secrets",
-        "password",
-        "passwd",
-        "pwd",
-        "passphrase",
-        "credential",
-        "credentials",
-        "authorization",
-        "auth",
-        "oauth",
-        "bearer",
-        "jwt",
-        "cookie",
-        "cookies",
-        "signature",
-        "sig",
-        "dsn",
-    }
-)
-# Names glued together without a separator, such as ``accesskey`` or ``ACCESSKEY``
-_SECRET_COMPOUNDS = (
-    "apikey",
-    "apitoken",
-    "accesskey",
-    "secretkey",
-    "privatekey",
-    "accesstoken",
-    "authtoken",
-    "connectionstring",
-)
-# Query parameters that carry a secret in a URL (SAS tokens, function keys)
-_SECRET_QUERY_NAMES = frozenset({"code", "sas"})
-# Values that are credentials whatever they are called
-_SECRET_VALUE = re.compile(
-    r"^(?:Bearer\s+\S{8,}"
-    r"|Basic\s+[A-Za-z0-9+/=]{8,}"
-    r"|sk-[A-Za-z0-9_-]{16,}"
-    r"|hf_[A-Za-z0-9]{20,}"
-    r"|gh[pousr]_[A-Za-z0-9]{20,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r"|xox[abprs]-[A-Za-z0-9-]{10,})$"
-)
-_USER_INFORMATION = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^/@\s]*@")
-_QUERY_NAME = re.compile(r"[?&;]([^=&;#\s]+)=")
+SENTENCE_TRANSFORMERS = "sentence-transformers"
 
 
 class EmbedderRecipeError(ValueError):
     """A recipe is invalid, has no registered kind, or a model has none."""
 
 
-def _looks_like_secret_name(name: str) -> bool:
-    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", name).lower()
-    segments = re.split(r"[^a-z0-9]+", spaced)
-    if any(segment in _SECRET_SEGMENTS for segment in segments):
-        return True
-    squashed = "".join(segments)
-    return any(compound in squashed for compound in _SECRET_COMPOUNDS)
-
-
 def _check_for_secrets(value: Any, path: str) -> None:
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise EmbedderRecipeError(
-                    f"recipe param names must be strings, got {key!r} in {path}"
-                )
-            if _looks_like_secret_name(key):
-                raise EmbedderRecipeError(
-                    f"{path}.{key} looks like a credential, and a recipe is saved. "
-                    "Leave it out and give the key through an environment variable "
-                    "or a dotenv file"
-                )
-            _check_for_secrets(item, f"{path}.{key}")
-    elif isinstance(value, (list, tuple)):
-        for i, item in enumerate(value):
-            _check_for_secrets(item, f"{path}[{i}]")
-    elif isinstance(value, str):
-        if _SECRET_VALUE.match(value.strip()):
-            raise EmbedderRecipeError(
-                f"{path} looks like a credential, and a recipe is saved. "
-                "Leave it out and give it through an environment variable "
-                "or a dotenv file"
-            )
-        if _USER_INFORMATION.match(value):
-            raise EmbedderRecipeError(
-                f"{path} is a URL with credentials in it, and a recipe is saved. "
-                "Leave them out of the URL"
-            )
-        for name in _QUERY_NAME.findall(value):
-            if _looks_like_secret_name(name) or name.lower() in _SECRET_QUERY_NAMES:
-                raise EmbedderRecipeError(
-                    f"{path} has a {name!r} query parameter that looks like a "
-                    "credential, and a recipe is saved. Leave it out of the URL"
-                )
+    check_for_secrets(value, path, EmbedderRecipeError)
 
 
 @dataclass(frozen=True)

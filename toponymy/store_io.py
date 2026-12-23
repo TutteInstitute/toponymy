@@ -14,6 +14,8 @@ restores what it remembers; it makes no model. The entry comes back empty, and
 ``Store.add_embedder`` or ``EmbedderEntry.rebuild`` binds a model to it, checking the
 model against the saved signature. A clusterer entry comes back empty too, and
 ``Store.add_clusterer`` binds a clusterer to it, checking its settings and its tree.
+An LLM entry saves its recipe and never the wrapper or an API key, and
+``Store.add_llm`` binds a wrapper to it, warning if it differs.
 Loading checks the loaded tree against each clusterer entry's fingerprint, so a store
 whose tree and annotations do not belong together is refused.
 
@@ -53,6 +55,7 @@ from toponymy.annotation import (
 )
 from toponymy.clusterer_entry import ClustererEntry, ClustererMismatchError
 from toponymy.embedder_entry import EmbedderEntry
+from toponymy.llm_entry import LLMEntry
 
 FORMAT_VERSION = 1
 STORE_FILE = "store.json"
@@ -300,6 +303,8 @@ def save_store(
             records.append({"kind": "embedder", **entry.to_dict()})
         elif isinstance(entry, ClustererEntry):
             records.append({"kind": "clusterer", **entry.to_dict()})
+        elif isinstance(entry, LLMEntry):
+            records.append({"kind": "llm", **entry.to_dict()})
         elif isinstance(entry, IndexedAnnotation):
             skipped.append(name)
             continue
@@ -386,6 +391,8 @@ def load_store(path: str | Path) -> Store:
                 store.add(EmbedderEntry.from_dict(record))
             elif kind == "clusterer":
                 store.add(ClustererEntry.from_dict(record))
+            elif kind == "llm":
+                store.add(LLMEntry.from_dict(record))
             elif kind == "corpus":
                 store.add(_decode_corpus_entry(record))
             else:

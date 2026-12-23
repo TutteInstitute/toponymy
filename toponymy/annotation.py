@@ -1337,6 +1337,51 @@ class Store(Mapping[str, Any]):
         self.add(entry, replace=replace)
         return entry
 
+    def add_llm(
+        self,
+        name: str,
+        llm: Any,
+        description: str | None = None,
+        *,
+        replace: bool = False,
+    ) -> Any:
+        """Add an LLM wrapper as an ``LLMEntry``.
+
+        The entry records the wrapper's recipe, if it has one, facts about it that are
+        safe to save, and the description. It never holds an API key. If the store
+        already holds an empty LLM of this name, one left by a load, the wrapper is
+        bound to it instead. A wrapper that differs from the saved one is bound anyway,
+        with an ``LLMChangedWarning``; see ``LLMEntry.bind``.
+
+        Returns
+        -------
+        LLMEntry
+            The entry now in the store.
+
+        Raises
+        ------
+        ValueError
+            If the name is taken without ``replace`` or collides with an attribute
+            of the store.
+        """
+        from toponymy.llm_entry import LLMEntry
+
+        current = self._entries.get(name)
+        if (
+            isinstance(current, LLMEntry)
+            and current.state is EntryState.EMPTY
+            and not replace
+        ):
+            current._bind(llm)
+            if description is not None:
+                current.description = description
+            return current
+
+        self._check_addable(name, replace=replace)
+        entry = LLMEntry(name, llm, description=description)
+        self.add(entry, replace=replace)
+        return entry
+
     def _annotation_items(self) -> Iterator[tuple[str, BaseAnnotation[Any]]]:
         return (
             (name, entry)
