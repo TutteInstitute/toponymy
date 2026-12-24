@@ -97,6 +97,8 @@ The Cohere embedder uses `input_type="search_query"` by default, which is optimi
 
 **AnthropicEmbedder**
 
+**Deprecated.** The Anthropic API has no embeddings endpoint, so this wrapper cannot generate embeddings. Use ``VoyageAIEmbedder`` instead.
+
 The AnthropicEmbedder provides access to embedding capabilities through Anthropic's API. While primarily known for their language models, Anthropic also offers embedding services.
 
 .. code-block:: python

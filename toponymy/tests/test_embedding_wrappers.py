@@ -84,6 +84,7 @@ class TestOpenAIEmbedder:
 
 
 class TestAnthropicEmbedder:
+    @pytest.mark.filterwarnings("ignore:AnthropicEmbedder is deprecated")
     @patch("anthropic.Anthropic")
     def test_encode(self, mock_anthropic):
         # Set up mock response
@@ -109,6 +110,13 @@ class TestAnthropicEmbedder:
 
         # Verify API was called correctly
         assert mock_client.embeddings.create.call_count == 2
+
+    @patch("anthropic.Anthropic")
+    def test_init_warns_deprecated(self, mock_anthropic, monkeypatch):
+        mock_anthropic.return_value = MagicMock()
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy")
+        with pytest.warns(FutureWarning, match="deprecated.*VoyageAIEmbedder"):
+            embedders.AnthropicEmbedder()
 
 
 class TestAzureAIEmbedder:

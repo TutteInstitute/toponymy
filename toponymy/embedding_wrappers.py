@@ -4,6 +4,7 @@ from numpy.typing import NDArray
 from tqdm.auto import tqdm
 import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential, wait_fixed
+from warnings import warn
 
 
 from typing import Optional, List, Protocol, Sequence
@@ -134,6 +135,14 @@ try:
             base_url: str = None,
             httpx_client: Optional[httpx.Client] = None,
         ):
+            warn(
+                (
+                    "AnthropicEmbedder is deprecated: the Anthropic API has no "
+                    "embeddings endpoint. Use VoyageAIEmbedder instead."
+                ),
+                FutureWarning,
+                stacklevel=2,
+            )
             api_key = resolve_api_key(api_key, env_new="ANTHROPIC_API_KEY")
             self.client = anthropic.Anthropic(api_key=api_key)
             self.model = model
