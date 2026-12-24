@@ -224,3 +224,151 @@ class TestVoyageAIEmbedder:
         _, kwargs = mock_post.call_args
         assert kwargs["json"]["model"] == "voyage-2"
         assert kwargs["json"]["input"] == texts
+    
+
+class TestLiteLLMEmbedder:
+    @staticmethod
+    def _response(n, dim=3, start=0, reverse=False):
+        # Build a fake litellm EmbeddingResponse: each item carries its index and
+        # a vector whose first value equals the global text position.
+        items = [
+            {"object": "embedding", "index": i, "embedding": [float(start + i)] * dim}
+            for i in range(n)
+        ]
+        if reverse:
+            items = list(reversed(items))
+        response = MagicMock()
+        response.data = items
+        return response
+
+    def _fake_embedding(self, dim=3, reverse=False):
+        def fake(model, input, **kwargs):
+            start = fake.seen
+            fake.seen += len(input)
+            return self._response(len(input), dim=dim, start=start, reverse=reverse)
+
+        fake.seen = 0
+        return fake
+
+    @pytest.mark.parametrize("n_texts", [0, 1, 96, 97])
+    @patch("litellm.embedding")
+    def test_encode_batch_boundaries(self, mock_embedding, n_texts):
+        mock_embedding.side_effect = self._fake_embedding()
+        embedder = embedders.LiteLLMEmbedder(
+            model="cohere/embed-multilingual-v3.0", api_key="fake_key"
+        )
+        texts = [f"text {i}" for i in range(n_texts)]
+        result = embedder.encode(texts)
+
+        assert isinstance(result, np.ndarray)
+        assert np.issubdtype(result.dtype, np.floating)
+        assert result.shape[0] == n_texts
+        if n_texts:
+            assert result.shape == (n_texts, 3)
+            np.testing.assert_array_equal(result[:, 0], np.arange(n_texts))
+        expected_calls = -(-n_texts // 96)  # ceil division
+        assert mock_embedding.call_count == expected_calls
+
+    @patch("litellm.embedding")
+    def test_results_are_sorted_by_index(self, mock_embedding):
+        mock_embedding.side_effect = self._fake_embedding(reverse=True)
+        embedder = embedders.LiteLLMEmbedder(
+            model="openai/text-embedding-3-small", api_key="k"
+        )
+        result = embedder.encode(["a", "b", "c"])
+        np.testing.assert_array_equal(result[:, 0], [0.0, 1.0, 2.0])
+
+    @patch("litellm.embedding")
+    def test_optional_arguments_not_sent_by_default(self, mock_embedding):
+        mock_embedding.side_effect = self._fake_embedding()
+        embedder = embedders.LiteLLMEmbedder(
+            model="openai/text-embedding-3-small", api_key="k"
+        )
+        embedder.encode(["a"])
+        kwargs = mock_embedding.call_args.kwargs
+        assert kwargs["model"] == "openai/text-embedding-3-small"
+        assert kwargs["input"] == ["a"]
+        assert kwargs["api_key"] == "k"
+        assert "input_type" not in kwargs
+        assert "dimensions" not in kwargs
+
+    @patch("litellm.embedding")
+    def test_optional_arguments_passed_on(self, mock_embedding):
+        mock_embedding.side_effect = self._fake_embedding()
+        embedder = embedders.LiteLLMEmbedder(
+            model="cohere/embed-multilingual-v3.0",
+            api_key="k",
+            api_base="https://proxy.example.com",
+            input_type="search_query",
+            dimensions=256,
+            timeout=30,
+            provider_kwargs={"user": "tester"},
+        )
+        embedder.encode(["a"])
+        kwargs = mock_embedding.call_args.kwargs
+        assert kwargs["input_type"] == "search_query"
+        assert kwargs["dimensions"] == 256
+        assert kwargs["timeout"] == 30
+        assert kwargs["api_base"] == "https://proxy.example.com"
+        assert kwargs["user"] == "tester"
+
+    def test_attributes(self):
+        embedder = embedders.LiteLLMEmbedder(
+            model="cohere/embed-multilingual-v3.0",
+            api_key="k",
+            api_base="https://proxy.example.com",
+        )
+        assert embedder.model == "cohere/embed-multilingual-v3.0"
+        assert embedder.base_url == "https://proxy.example.com"
+        assert embedder.batch_size == 96
+
+    @patch("litellm.embedding")
+    def test_api_key_from_provider_environment_variable(
+        self, mock_embedding, monkeypatch
+    ):
+        monkeypatch.setenv("COHERE_API_KEY", "env_key")
+        mock_embedding.side_effect = self._fake_embedding()
+        embedder = embedders.LiteLLMEmbedder(model="cohere/embed-multilingual-v3.0")
+        embedder.encode(["a"])
+        assert mock_embedding.call_args.kwargs["api_key"] == "env_key"
+
+    @patch("litellm.embedding")
+    def test_explicit_api_key_wins_over_environment(self, mock_embedding, monkeypatch):
+        monkeypatch.setenv("COHERE_API_KEY", "env_key")
+        mock_embedding.side_effect = self._fake_embedding()
+        embedder = embedders.LiteLLMEmbedder(
+            model="cohere/embed-multilingual-v3.0", api_key="explicit"
+        )
+        embedder.encode(["a"])
+        assert mock_embedding.call_args.kwargs["api_key"] == "explicit"
+
+    @patch("litellm.embedding")
+    def test_missing_key_is_left_to_litellm(self, mock_embedding, monkeypatch):
+        monkeypatch.delenv("COHERE_API_KEY", raising=False)
+        mock_embedding.side_effect = self._fake_embedding()
+        embedder = embedders.LiteLLMEmbedder(model="cohere/embed-multilingual-v3.0")
+        embedder.encode(["a"])
+        assert "api_key" not in mock_embedding.call_args.kwargs
+
+    @patch("litellm.embedding")
+    def test_wrong_number_of_embeddings_raises(self, mock_embedding):
+        mock_embedding.return_value = self._response(1)
+        embedder = embedders.LiteLLMEmbedder(
+            model="openai/text-embedding-3-small", api_key="k"
+        )
+        with pytest.raises(ValueError, match="Expected 2 embeddings"):
+            embedder.encode(["a", "b"])
+
+    @patch("litellm.embedding")
+    def test_items_without_index_are_embedded_one_at_a_time(self, mock_embedding):
+        def fake(model, input, **kwargs):
+            response = MagicMock()
+            response.data = [{"embedding": [float(len(t))]} for t in input]
+            return response
+
+        mock_embedding.side_effect = fake
+        embedder = embedders.LiteLLMEmbedder(model="someprovider/model", api_key="k")
+        result = embedder.encode(["a", "bb", "ccc"])
+        np.testing.assert_array_equal(result[:, 0], [1.0, 2.0, 3.0])
+        # one batched call, then one call per text
+        assert mock_embedding.call_count == 4
