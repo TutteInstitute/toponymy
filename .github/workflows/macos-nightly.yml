@@ -1,0 +1,22 @@
+name: macOS nightly diagnostic
+
+# One macOS job a night, to see how often GitHub hands out a macOS runner. It is a
+# separate workflow so a missing runner never marks the main nightly run or a pull
+# request as failed. The run history shows each night's wait and outcome.
+on:
+  schedule:
+  - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS nightly - Python 3.13
+    uses: ./.github/workflows/test-job.yml
+    with:
+      image-name: macos-latest
+      python-version: "3.13"
+      suite: pr
+      timeout-minutes: 60
