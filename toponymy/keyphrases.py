@@ -878,7 +878,8 @@ def bm25_keyphrases(
             np.ones(class_labels.shape[0]),
             (class_labels, np.arange(class_labels.shape[0])),
         ),
-        shape=(class_labels.max() + 1, class_labels.shape[0]),
+        # class_labels leaves out the clusters without any keyphrase
+        shape=(cluster_label_vector.max() + 1, class_labels.shape[0]),
     )
     class_count_matrix = groupby_matrix @ count_matrix
 
