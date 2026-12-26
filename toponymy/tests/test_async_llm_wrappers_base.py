@@ -281,6 +281,28 @@ async def test_async_generate_topic_names_routes_to_system_prompt_batch():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wrapper_cls, response",
+    [
+        (DummyAsyncSingleWrapper, SYSTEM_RESPONSE),
+        (DummyCombinedOnlyWrapper, SINGLE_RESPONSE),
+    ],
+)
+async def test_acall_llm_for_prompt_sends_one_rendering(wrapper_cls, response):
+    events = []
+    wrapper = wrapper_cls()
+    wrapper.callback = events.append
+
+    result = await wrapper._acall_llm_for_prompt(
+        make_prompt(), temperature=0.4, max_tokens=128
+    )
+
+    assert result == response
+    # One event per request to the provider
+    assert [event["raw_response"] for event in events] == [response]
+
+
+@pytest.mark.asyncio
 @pytest.mark.filterwarnings("ignore:Failed to generate")
 async def test_async_generate_topic_names_partial_success(
     mock_data,
