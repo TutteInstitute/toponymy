@@ -1205,17 +1205,12 @@ class AsyncLLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
         supports_system_prompts = self.supports_system_prompts
         prompt = validate_prompt(prompt, supports_system_prompts)
 
-        if supports_system_prompts:
-            result = await self._asafe_call_llm(
-                self._call_single_llm_with_system,
-                prompt=prompt,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                routine=routine,
-            )
-
         result = await self._asafe_call_llm(
-            self._call_single_llm,
+            (
+                self._call_single_llm_with_system
+                if supports_system_prompts
+                else self._call_single_llm
+            ),
             prompt=prompt,
             temperature=temperature,
             max_tokens=max_tokens,
