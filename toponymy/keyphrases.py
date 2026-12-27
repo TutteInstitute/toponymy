@@ -1,3 +1,7 @@
+from array import array
+from collections import defaultdict
+from itertools import count
+
 import numpy as np
 
 from typing import List, Tuple, FrozenSet, Dict, Callable, Any, Optional, Protocol
@@ -291,6 +295,80 @@ def build_keyphrase_count_matrix(
     return result
 
 
+def _build_word_ngram_matrix(
+    docs: List[str],
+    ngram_range: Tuple[int, int],
+    token_pattern: str,
+    max_features: int,
+    min_occurrences: int,
+    stop_words: FrozenSet[str],
+) -> Optional[Tuple[scipy.sparse.csr_matrix, List[str]]]:
+    """
+    Counts the most common word n-grams of the documents, except those that start or end with a stop word.
+
+    The result is that of build_keyphrase_vocabulary and build_keyphrase_count_matrix, but words and n-grams are
+    numbers here, and only the chosen n-grams become text. Returns None if there are no keyphrases, and if a token
+    is not a single word, because different n-grams can have the same text then.
+    """
+    tokenize = CountVectorizer(token_pattern=token_pattern).build_analyzer()
+    numbers = defaultdict(count().__next__)  # a new number for every new word
+    tokens = array("i")
+    for doc in docs:
+        tokens.extend(map(numbers.__getitem__, tokenize(doc)))
+        tokens.append(-1)  # the end of the document
+    words, tokens = list(numbers), np.array(tokens)
+    if any(word.split() != [word] for word in words):
+        return None
+    doc_of_token = np.cumsum(tokens < 0, dtype=np.int32)
+    # The end of a document (-1) takes the last entry
+    allowed = np.array([word not in stop_words for word in words] + [False])[tokens]
+
+    matrices, first_starts, lengths = [], [], []
+    # For every n-gram that does not start with a stop word: the place of its first word, and its number
+    starts = np.flatnonzero(allowed)
+    ngrams = tokens[starts].astype(np.int64)  # the products below need 64 bits
+    for n in range(1, ngram_range[1] + 1):
+        if n > 1:
+            # Add the next word, unless the document ends there
+            longer = tokens[starts + n - 1] >= 0
+            starts = starts[longer]
+            pairs = ngrams[longer] * len(words) + tokens[starts + n - 1]
+            _, ngrams = np.unique(pairs, return_inverse=True)
+        # Longer n-grams are never more frequent than their first n words, so rare ones can go
+        frequent = (np.bincount(ngrams) >= min_occurrences)[ngrams]
+        starts, ngrams = starts[frequent], ngrams[frequent]
+        if n >= ngram_range[0]:
+            useful = allowed[starts + n - 1]
+            _, first, columns = np.unique(
+                ngrams[useful], return_index=True, return_inverse=True
+            )
+            ones = np.ones(len(columns), dtype=np.int32)
+            matrices.append(
+                scipy.sparse.csr_matrix(
+                    (ones, (doc_of_token[starts[useful]], columns)),
+                    shape=(len(docs), len(first)),
+                )
+            )
+            first_starts.append(starts[useful][first])
+            lengths.append(np.full(len(first), n))
+
+    # The most common n-grams first, and equally common ones as CountVectorizer lists them: by document, length and place
+    matrix = scipy.sparse.hstack(matrices, format="csr")
+    first_starts, lengths = np.concatenate(first_starts), np.concatenate(lengths)
+    counts = np.asarray(matrix.sum(axis=0)).ravel()
+    chosen = np.lexsort((first_starts, lengths, doc_of_token[first_starts], -counts))
+    chosen = chosen[:max_features]
+    if len(chosen) == 0:
+        return None
+    keyphrases = [
+        " ".join([words[token] for token in tokens[start : start + n]])
+        for start, n in zip(first_starts[chosen], lengths[chosen])
+    ]
+    matrix = matrix[:, chosen]
+    matrix.sort_indices()
+    return matrix, keyphrases
+
+
 def build_object_x_keyphrase_matrix(
     objects: List[str],
     ngram_range: Tuple[int, int] = (1, 4),
@@ -324,6 +402,7 @@ def build_object_x_keyphrase_matrix(
         The set of stop words to use, by default sklearn.feature_extraction.text.ENGLISH_STOP_WORDS.
     n_jobs : int, optional
         The number of jobs to use in parallel processing, by default -1. If -1, all available cores are used.
+        Only used with a tokenizer, or if token_pattern gives tokens that are not single words.
     min_chunk_size : int, optional
         The minimum chunk size for parallel processing, by default 20_000.
     verbose : bool, optional
@@ -341,6 +420,18 @@ def build_object_x_keyphrase_matrix(
             token_pattern=token_pattern,
             ngram_range=ngram_range,
         )
+        counted = _build_word_ngram_matrix(
+            objects,
+            ngram_range,
+            token_pattern,
+            max_features,
+            min_occurrences,
+            stop_words,
+        )
+        if counted is not None:
+            if verbose:
+                print(f"Found {len(counted[1])} keyphrases.")
+            return counted
         ngrammer = cv.build_analyzer()
     else:
         ngrammer = create_tokenizers_ngrammer(tokenizer, ngram_range=ngram_range)
@@ -405,6 +496,7 @@ class KeyphraseBuilder:
 
     n_jobs : int, optional
         The number of jobs to use in parallel processing, by default -1. If -1, all available cores are used.
+        Only used with a tokenizer, or if token_pattern gives tokens that are not single words.
 
     embedder : Optional[TextEmbedderProtocol], optional
         An optional embedder to generate keyphrase vectors, by default None.

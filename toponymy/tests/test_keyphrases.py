@@ -220,6 +220,101 @@ def test_matching_sklearn(test_objects, ngram_range, token_pattern, max_features
     assert np.all(count_matrix.toarray() == sklearn_matrix.toarray())
 
 
+def assert_same_as_with_text_ngrams(
+    objects, token_pattern, ngram_range, stop_words, max_features, min_occurrences
+):
+    ngrammer = CountVectorizer(
+        token_pattern=token_pattern, ngram_range=ngram_range
+    ).build_analyzer()
+    keyphrases = build_keyphrase_vocabulary(
+        objects,
+        ngrammer=ngrammer,
+        max_features=max_features,
+        min_occurrences=min_occurrences,
+        stop_words=stop_words,
+        n_jobs=1,
+    )
+    expected = build_keyphrase_count_matrix(
+        objects,
+        {keyphrase: i for i, keyphrase in enumerate(keyphrases)},
+        ngrammer=ngrammer,
+        n_jobs=1,
+    )
+
+    matrix, result = build_object_x_keyphrase_matrix(
+        objects,
+        token_pattern=token_pattern,
+        ngram_range=ngram_range,
+        stop_words=stop_words,
+        max_features=max_features,
+        min_occurrences=min_occurrences,
+        n_jobs=1,
+    )
+    assert result == keyphrases
+    assert matrix.shape == expected.shape
+    assert matrix.dtype == expected.dtype
+    np.testing.assert_array_equal(matrix.indptr, expected.indptr)
+    np.testing.assert_array_equal(matrix.indices, expected.indices)
+    np.testing.assert_array_equal(matrix.data, expected.data)
+
+
+@pytest.mark.parametrize("ngram_range", [(1, 4), (2, 3), (1, 1)])
+@pytest.mark.parametrize("stop_words", [ENGLISH_STOP_WORDS, frozenset()])
+@pytest.mark.parametrize("max_features, min_occurrences", [(50_000, 2), (300, 1)])
+def test_word_ngrams_counted_as_numbers(
+    test_objects, ngram_range, stop_words, max_features, min_occurrences
+):
+    assert_same_as_with_text_ngrams(
+        test_objects
+        + ["", "of the", test_objects[0], "Ünder 東京 CAFÉ, ünder 東京 café"],
+        r"(?u)\b\w[-'\w]+\b",
+        ngram_range,
+        stop_words,
+        max_features,
+        min_occurrences,
+    )
+
+
+@pytest.mark.parametrize("max_features", range(1, 12))
+def test_ties_between_word_ngrams(max_features):
+    # Equally common n-grams stay in the order of the documents, then by length and place
+    objects = ["d c b a", "b d c e", "e d c"]
+    assert_same_as_with_text_ngrams(
+        objects, r"\w", (1, 3), frozenset(), max_features, 1
+    )
+
+
+@pytest.mark.parametrize("token_pattern", [r"\w+ \w+|\w+", r"\w+ ?", r"\w*"])
+def test_ngrams_of_tokens_that_are_not_words(token_pattern):
+    # "a b" and "c" have the same text as "a" and "b c"
+    objects = ["a b, c, d", "a, b c, d", "b, a b c d", "d. a, c d"]
+    assert_same_as_with_text_ngrams(
+        objects, token_pattern, (1, 3), frozenset(["a"]), 50, 1
+    )
+
+
+def test_many_different_words():
+    # With 32-bit numbers "w0 w5" and "w32768 w5" would be the same
+    objects = [" ".join(f"w{i}" for i in range(2**17)), "w0 w5", "w32768 w5"]
+    assert_same_as_with_text_ngrams(objects, r"\w+", (2, 2), frozenset(), 10, 1)
+
+
+def test_word_ngrams_do_not_use_the_text_functions(monkeypatch):
+    # The tests above would also pass if the functions for tokenizers did all the work
+    monkeypatch.setattr("toponymy.keyphrases.build_keyphrase_vocabulary", None)
+    matrix, keyphrases = build_object_x_keyphrase_matrix(
+        ["the red fox", "red fox", ""], min_occurrences=2, verbose=True
+    )
+    assert keyphrases == ["red", "fox", "red fox"]
+    assert matrix.toarray().tolist() == [[1, 1, 1], [1, 1, 1], [0, 0, 0]]
+
+
+@pytest.mark.parametrize("objects", [["", "a"], ["of the"], ["red green", "blue sky"]])
+def test_no_word_ngram_is_frequent_enough(objects):
+    with pytest.raises(ValueError, match="No keyphrases found"):
+        build_object_x_keyphrase_matrix(objects, min_occurrences=2, n_jobs=1)
+
+
 @pytest.mark.parametrize("n_keyphrases", [3, 5])
 @pytest.mark.parametrize("diversify_alpha", [0.0, 0.5, 1.0])
 def test_central_keyphrases_result_sizes(
