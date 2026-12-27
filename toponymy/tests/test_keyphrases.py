@@ -356,6 +356,28 @@ def test_bm25_keyphrases(
             )
 
 
+@pytest.mark.parametrize("n_without_keyphrases", [1, 2, 10])
+def test_bm25_keyphrases_when_the_last_clusters_have_no_keyphrases(
+    cluster_layer, matrix, keyphrases, keyphrase_vectors, embedder, n_without_keyphrases
+):
+    n_clusters = cluster_layer.max() + 1
+    n_with_keyphrases = n_clusters - n_without_keyphrases
+    matrix = matrix.multiply(cluster_layer[:, None] < n_with_keyphrases).tocsr()
+
+    result = bm25_keyphrases(
+        cluster_layer, matrix, keyphrases, keyphrase_vectors, embedder
+    )
+
+    assert [phrases == ["No notable keyphrases"] for phrases in result] == [
+        cluster >= n_with_keyphrases for cluster in range(n_clusters)
+    ]
+    # The same clusters numbered in reverse get the same keyphrases
+    reversed_layer = np.where(cluster_layer < 0, -1, n_clusters - 1 - cluster_layer)
+    assert result[::-1] == bm25_keyphrases(
+        reversed_layer, matrix, keyphrases, keyphrase_vectors, embedder
+    )
+
+
 def test_bm25_keyphrases_do_not_depend_on_object_order(
     cluster_layer, matrix, keyphrases, keyphrase_vectors, embedder
 ):
