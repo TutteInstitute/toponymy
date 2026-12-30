@@ -140,6 +140,16 @@ def test_should_retry_generic_exception_returns_true():
     assert _should_retry(RuntimeError("retry me")) is True
 
 
+def test_ctrl_c_during_a_request_is_not_retried():
+    wrapper = DummySingleWrapper()
+    wrapper._call_llm_with_system_prompt = Mock(side_effect=KeyboardInterrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        wrapper.generate_topic_name(make_prompt())
+
+    assert wrapper._call_llm_with_system_prompt.call_count == 1
+
+
 # Test safe calling
 def test_safe_call_llm_wraps_fail_fast_exception():
     wrapper = DummyFailFastWrapper()

@@ -41,6 +41,7 @@ from tenacity import (
     wait_random_exponential,
 )
 
+from concurrent.futures import wait
 from dataclasses import dataclass
 
 import re
@@ -163,8 +164,11 @@ class _SyncBridge:
 
         future = asyncio.run_coroutine_threadsafe(coro, cls._ensure_loop())
         try:
+            # On Windows, Ctrl+C does not end a wait without a timeout
+            while not future.done():
+                wait([future], timeout=0.1)
             return future.result()
-        except KeyboardInterrupt:
+        except BaseException:  # Ctrl+C, or what another signal handler raises
             future.cancel()
             raise
 
@@ -173,7 +177,22 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_SyncBridge._reset_after_fork)
 
 
-def _should_retry(e: Exception) -> bool:
+async def _gather(coroutines: List[Coroutine[Any, Any, T]]) -> List[T]:
+    """
+    asyncio.gather, but if one of the coroutines fails, the others are cancelled.
+    """
+    tasks = [asyncio.create_task(coroutine) for coroutine in coroutines]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+
+
+def _should_retry(e: BaseException) -> bool:
+    # tenacity also asks about Ctrl+C and cancelled tasks, which must end the run
+    if not isinstance(e, Exception):
+        return False
     if isinstance(e, InvalidLLMInputError):
         return False
     if isinstance(e, FailFastLLMError):
@@ -1050,7 +1069,7 @@ class AsyncLLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
             )
             for prompt in prompts
         ]
-        return await asyncio.gather(*tasks)
+        return await _gather(tasks)
 
     async def _call_llm_with_system_prompt_batch(
         self,
@@ -1107,7 +1126,7 @@ class AsyncLLMWrapper(DebugCallbackMixin, LLMErrorHandlingMixin, ABC):
             for prompt in prompts
         ]
 
-        return await asyncio.gather(*tasks)
+        return await _gather(tasks)
 
     async def _call_llm_batch_for_prompts(
         self,
