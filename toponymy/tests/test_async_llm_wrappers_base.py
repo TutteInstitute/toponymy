@@ -1,3 +1,4 @@
+import asyncio
 import warnings
 
 import pytest
@@ -49,6 +50,21 @@ class DummyAsyncFailFastWrapper(AsyncLLMWrapper):
 
     async def _call_single_llm_with_system(self, prompt, temperature, max_tokens):
         raise DummyAsyncProviderError("bad config")
+
+
+class DummySlowAsyncWrapper(AsyncLLMWrapper):
+    """Counts its requests and takes a second to answer."""
+
+    def __init__(self, error=None):
+        self.error = error
+        self.sent = 0
+
+    async def _call_single_llm_with_system(self, prompt, temperature, max_tokens):
+        if prompt["user"] == "fails":
+            raise self.error
+        self.sent += 1
+        await asyncio.sleep(1)
+        return SYSTEM_RESPONSE
 
 
 class DummyBatchWrapper(AsyncLLMWrapper):
@@ -220,6 +236,32 @@ async def test_safe_call_with_retry_result_raises_invalid_input():
 
     with pytest.raises(InvalidLLMInputError, match="bad input"):
         await wrapper._safe_call_with_retry_result(invalid_fn)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_requests_are_not_sent_again():
+    wrapper = DummySlowAsyncWrapper()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(
+            wrapper.generate_topic_names([make_prompt()] * 3), timeout=0.1
+        )
+
+    assert wrapper.sent == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [InvalidLLMInputError, asyncio.CancelledError])
+async def test_error_that_ends_a_batch_cancels_its_other_requests(error):
+    wrapper = DummySlowAsyncWrapper(error)
+
+    with pytest.raises(error):
+        await wrapper.generate_topic_names(
+            [make_prompt(), {**make_prompt(), "user": "fails"}]
+        )
+
+    await asyncio.sleep(0.1)
+    assert asyncio.all_tasks() == {asyncio.current_task()}
 
 
 @pytest.mark.asyncio

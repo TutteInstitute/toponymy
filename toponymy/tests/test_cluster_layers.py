@@ -1,10 +1,15 @@
-from toponymy.cluster_layer import ClusterLayerText, ClusterLayer
+from toponymy.cluster_layer import ClusterLayerText, ClusterLayer, run_async
 from toponymy.llm_wrappers import LLMWrapper
 from toponymy.keyphrases import KeyphraseBuilder
 from toponymy.clustering import centroids_from_labels, ToponymyClusterer
 
+from contextlib import closing
+from contextvars import ContextVar
 from pathlib import Path
 
+import _thread
+import asyncio
+import threading
 import numpy as np
 
 import pytest
@@ -325,3 +330,45 @@ def test_failed_names_do_not_trigger_extra_disambiguation(monkeypatch):
     cluster_layer.name_topics(FirstPassFailsLLM(), 1.0, [[]], "sentences", "about cats")
 
     assert disambiguation_passes == [["", "", "", "Cats"]]
+
+
+def test_run_async_inside_a_running_loop():
+    variable = ContextVar("variable", default="lost")
+
+    async def value():
+        return variable.get(), asyncio.get_running_loop()
+
+    async def error():
+        raise ValueError("error")
+
+    async def cell():
+        variable.set("kept")
+        first, loop = run_async(value())
+        assert first == "kept"
+        with pytest.raises(ValueError, match="error"):
+            run_async(error())
+        # A client that a wrapper keeps is bound to its loop
+        assert run_async(value()) == ("kept", loop)
+
+    asyncio.run(cell())
+
+
+def test_ctrl_c_cancels_run_async_inside_a_running_loop():
+    cancelled = threading.Event()
+
+    async def requests():
+        await asyncio.sleep(0.2)
+        _thread.interrupt_main()
+        try:
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def cell():
+        with pytest.raises(KeyboardInterrupt):
+            run_async(requests())
+
+    with closing(asyncio.new_event_loop()) as loop:
+        loop.run_until_complete(cell())
+    assert cancelled.wait(timeout=1)

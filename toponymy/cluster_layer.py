@@ -29,7 +29,7 @@ from toponymy.templates import (
     SUMMARY_KINDS,
     default_extract_topic_names,
 )
-from toponymy.llm_wrappers import LLMWrapper, AsyncLLMWrapper
+from toponymy.llm_wrappers import LLMWrapper, AsyncLLMWrapper, _SyncBridge
 from toponymy.embedding_wrappers import TextEmbedderProtocol
 from toponymy.prompt_construction import (
     topic_name_prompt,
@@ -48,24 +48,13 @@ def run_async(coro):
     Run an async coroutine in both Jupyter and regular Python environments.
     """
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         # No running loop - regular Python
         return asyncio.run(coro)
     else:
         # Running loop exists - likely Jupyter
-        try:
-            import nest_asyncio
-
-            nest_asyncio.apply()
-            return loop.run_until_complete(coro)
-        except ImportError:
-            # Fallback to thread-based approach
-            from concurrent.futures import ThreadPoolExecutor
-
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(asyncio.run, coro)
-                return future.result()
+        return _SyncBridge.run(coro)
 
 
 class ClusterLayer(ABC):
