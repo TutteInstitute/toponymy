@@ -482,6 +482,47 @@ def test_toponymy_with_mock_namer(
     assert len(model.cluster_layers_[1].cluster_labels) == len(cluster_label_vector)
 
 
+@pytest.mark.parametrize(
+    "keyphrase_method", ["saturated_coverage", "facility_location", "graph_cut"]
+)
+def test_fit_with_submodular_keyphrases(
+    keyphrase_method,
+    embedder,
+    clusterer,
+    all_sentences,
+    object_vectors,
+    clusterable_vectors,
+):
+    prompts = []
+
+    class Namer(MockNamer):
+        def _call_llm_with_system_prompt(self, prompt, temperature, max_tokens):
+            prompts.append(prompt["user"])
+            return self._next(max_tokens)
+
+        def generate_topic_cluster_names(self, prompt, old_names, **kwargs):
+            return old_names
+
+    clusterer.fit(clusterable_vectors, object_vectors)
+    model = Toponymy(
+        Namer(['{"topic_name": "A topic", "topic_specificity": 0.5}'], []),
+        embedder,
+        clusterer,
+        keyphrase_builder=KeyphraseBuilder(n_jobs=1),
+    )
+    model.fit(
+        all_sentences,
+        object_vectors,
+        clusterable_vectors,
+        keyphrase_method=keyphrase_method,
+    )
+
+    clusters = model.cluster_layers_[0].keyphrases
+    assert clusters
+    for keyphrases in clusters:
+        assert any(", ".join(keyphrases) in prompt for prompt in prompts)
+
+
 def test_toponymy_uses_summary_templates_for_summary_layer_class():
     model = Toponymy(
         MagicMock(),
